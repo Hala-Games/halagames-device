@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/refresh.ts": {
+      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+    }
+  },
+  "schedules": {
+    "device-refresh": {
+      "schedule": "0 8,20 * * *",
+      "timezone": "Asia/Ho_Chi_Minh",
+      "function": "api/refresh"
+    }
+  },
+  "rewrites": [
+    { "source": "/", "destination": "/api/admin" },
+    { "source": "/devices.json", "destination": "/api/devices" }
+  ]
+}

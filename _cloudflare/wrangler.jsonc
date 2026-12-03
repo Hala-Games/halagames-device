@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "halagames-device",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-02",
+  "observability": { "enabled": true },
+  // 01:00 and 13:00 UTC = 08:00 and 20:00 giờ VN
+  "triggers": { "crons": ["0 1,13 * * *"] },
+  "kv_namespaces": [
+    { "binding": "DEVICE_KV", "id": "<KV_NAMESPACE_ID>" }
+  ],
+  "r2_buckets": [
+    { "binding": "DEVICE_BUCKET", "bucket_name": "halagames-device" }
+  ]
+}

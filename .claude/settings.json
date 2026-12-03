@@ -1,0 +1,6 @@
+{
+  "enabledPlugins": {
+    "cloudflare@cloudflare": true,
+    "vercel@anthropic-plugin-directory": true
+  }
+}
