@@ -118,6 +118,77 @@ Filter dùng `LIKE ? ESCAPE '\'` và escape `%` `_` `\` trong input, nên gõ `1
 
 Offset (`page` + `LIMIT/OFFSET`) kèm `COUNT(*)`, hai câu gộp vào một D1 batch nên chỉ 1 round trip. Bảng ~14k dòng thì offset không thành vấn đề; nếu sau này giữ lâu hơn thì đổi sang cursor theo `created_at`.
 
+
+## Gửi log từ game client
+
+```
+POST https://halagames-device.vercel.app/api/logs
+x-api-key: <LOG_INGEST_KEY>
+content-type: application/json
+
+{"content": "...", "gameId": "tlmn", "levelId": "lv_12", "type": "crash"}
+```
+
+Cả 4 field đều bắt buộc.
+
+| field | kiểu | giới hạn |
+|---|---|---|
+| `content` | string | không rỗng, ≤ 32768 byte UTF-8 (~32 KiB) |
+| `gameId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
+| `levelId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
+| `type` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
+
+Ba field `gameId`/`levelId`/`type` không nhận khoảng trắng, `/`, tiếng Việt có dấu hay ký tự lạ. Sai một field là cả request bị từ chối, không có log nào được ghi. `type` là chuỗi tự do, không phải enum: client tự quy ước (`crash`, `net_error`, `desync`…), miễn hợp regex.
+
+Thành công trả `201`:
+
+```json
+{"id":"<uuid>","gameId":"tlmn","levelId":"lv_12","type":"crash","createdAt":1764745200000,"r2Key":"logs/tlmn/2026-12-03/<uuid>.txt"}
+```
+
+Thất bại trả `400 {"error":"..."}` (sai input) hoặc `401` (sai/thiếu `x-api-key`). Log giữ **14 ngày** rồi tự xoá.
+
+Gọi fire-and-forget, đừng chặn gameplay và đừng retry nhiều: `400` retry bao nhiêu lần cũng sai. Mỗi log là một row D1, trần free tier là 100.000 row ghi/ngày, nên đừng log mỗi frame — chỉ log sự kiện đáng điều tra.
+
+Unity:
+
+```csharp
+using System.Text;
+using UnityEngine;
+using UnityEngine.Networking;
+
+const string LOG_URL = "https://halagames-device.vercel.app/api/logs";
+const string LOG_KEY = "<LOG_INGEST_KEY>";
+
+[System.Serializable]
+class LogBody { public string content, gameId, levelId, type; }
+
+public static void SendLog(string content, string gameId, string levelId, string type)
+{
+    var body = new LogBody { content = content, gameId = gameId, levelId = levelId, type = type };
+    var req = new UnityWebRequest(LOG_URL, "POST")
+    {
+        uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(body))),
+        downloadHandler = new DownloadHandlerBuffer(),
+        timeout = 10,
+    };
+    req.SetRequestHeader("content-type", "application/json");
+    req.SetRequestHeader("x-api-key", LOG_KEY);
+    var op = req.SendWebRequest();
+    op.completed += _ =>
+    {
+        if (req.result != UnityWebRequest.Result.Success)
+            Debug.LogWarning($"log failed {req.responseCode} {req.downloadHandler.text}");
+        req.Dispose();
+    };
+}
+```
+
+`LOG_INGEST_KEY` nằm trong build client nên coi như đã lộ. Nó chỉ cho phép ghi, không đọc được log của ai. Đừng dùng lại key này cho việc gì khác.
+
+Xem log ở `https://halagames-device.vercel.app/#logs`, tab **Logs**, đăng nhập bằng `ADMIN_PASSWORD` (user để trống).
+
+
 ## Setup
 
 R2 (Cloudflare dashboard → R2):
