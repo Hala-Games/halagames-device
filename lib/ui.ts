@@ -60,7 +60,7 @@ export const ADMIN_HTML = `<!doctype html>
 </section>
 
 <section class="panel" id="panel-logs" hidden>
-  <div class="muted">Metadata ở Cloudflare D1, nội dung ở R2 dưới <code>logs/{gameId}/{ngày}/{id}.txt</code>. Giữ 14 ngày rồi tự xoá.</div>
+  <div class="muted">Metadata ở Cloudflare D1, nội dung ở R2 dưới <code>logs/{gameId}/{ngày}/{id}.json</code>. Giữ 14 ngày rồi tự xoá.</div>
   <div class="filters">
     <input id="f-game" placeholder="gameId (khớp gần đúng)" maxlength="40">
     <input id="f-level" placeholder="levelId (khớp gần đúng)" maxlength="40">
@@ -322,7 +322,7 @@ async function openLog(id) {
     document.getElementById('dlg-meta').textContent =
       fmtTime(data.createdAt) + ' · ' + data.gameId + ' · ' + data.levelId +
       ' · ' + data.type + ' · ' + data.r2Key;
-    body.textContent = data.content;
+    body.textContent = JSON.stringify(data.content, null, 2);
   } catch (e) {
     document.getElementById('dlg-meta').textContent = 'Lỗi: ' + e.message;
   }

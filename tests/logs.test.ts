@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 /** In-memory stand-ins for R2 and D1, so the handlers run without credentials. */
-const objects = new Map<string, string>();
+const objects = new Map<string, unknown>();
 let statements: { sql: string; params: unknown[] }[] = [];
 /** Rows the fake D1 returns, newest first; each test sets what it needs. */
 let rows: Record<string, unknown>[] = [];
@@ -11,11 +11,9 @@ vi.mock('../lib/store.js', () => ({
   KEYWORDS_KEY: 'keywords.json',
   DEVICES_KEY: 'devices.json',
   LAST_RUN_KEY: 'last-run.json',
-  readJson: async () => null,
-  writeJson: async () => {},
+  readJson: async (key: string) => objects.get(key) ?? null,
+  writeJson: async (key: string, value: unknown) => void objects.set(key, value),
   getObject: async () => null,
-  putText: async (key: string, text: string) => void objects.set(key, text),
-  getText: async (key: string) => objects.get(key) ?? null,
 }));
 
 vi.mock('../lib/d1.js', () => ({
@@ -74,20 +72,21 @@ describe('ingest auth', () => {
 
   it('rejects everything when LOG_INGEST_KEY is unset', async () => {
     delete process.env.LOG_INGEST_KEY;
-    expect((await post({ content: 'x', gameId: 'g', levelId: 'l', type: 'crash' })).status).toBe(
+    expect((await post({ content: {}, gameId: 'g', levelId: 'l', type: 'crash' })).status).toBe(
       401,
     );
   });
 
   it('does not accept the admin password', async () => {
-    expect((await post({ content: 'x' }, { authorization: basic })).status).toBe(401);
+    expect((await post({ content: {} }, { authorization: basic })).status).toBe(401);
   });
 });
 
 describe('ingest', () => {
-  it('writes the body to R2 and one row to D1', async () => {
+  it('writes the body to R2 as JSON and one row to D1', async () => {
+    const content = { msg: 'boom', stack: ['a', 'b'], code: 7 };
     const res = await post({
-      content: 'boom\nstack',
+      content,
       gameId: 'tlmn',
       levelId: 'lv_12',
       type: 'crash',
@@ -95,8 +94,8 @@ describe('ingest', () => {
     expect(res.status).toBe(201);
     const meta = (await res.json()) as { id: string; r2Key: string; createdAt: number };
 
-    expect(meta.r2Key).toMatch(/^logs\/tlmn\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.txt$/);
-    expect(objects.get(meta.r2Key)).toBe('boom\nstack');
+    expect(meta.r2Key).toMatch(/^logs\/tlmn\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.json$/);
+    expect(objects.get(meta.r2Key)).toEqual(content);
     expect(statements[0].sql).toContain('INSERT INTO logs');
     expect(statements[0].params).toEqual([
       meta.id,
@@ -108,12 +107,14 @@ describe('ingest', () => {
     ]);
   });
 
-  const ok = { content: 'x', gameId: 'g', levelId: 'l', type: 't' };
+  const ok = { content: { a: 1 }, gameId: 'g', levelId: 'l', type: 't' };
   const bad: [string, Record<string, unknown>][] = [
     ['content missing', { ...ok, content: undefined }],
-    ['content empty', { ...ok, content: '' }],
-    ['content too big', { ...ok, content: 'x'.repeat(32 * 1024 + 1) }],
-    ['content not a string', { ...ok, content: 123 }],
+    ['content null', { ...ok, content: null }],
+    ['content too big', { ...ok, content: { a: 'x'.repeat(32 * 1024) } }],
+    ['content a string', { ...ok, content: 'boom' }],
+    ['content a number', { ...ok, content: 123 }],
+    ['content a boolean', { ...ok, content: true }],
     ['gameId missing', { ...ok, gameId: undefined }],
     ['gameId blank', { ...ok, gameId: '  ' }],
     ['gameId traversal', { ...ok, gameId: '../../etc' }],
@@ -212,8 +213,9 @@ describe('listing', () => {
 
 describe('detail', () => {
   it('returns the metadata plus the body read back from R2', async () => {
+    const content = { trace: 'here', depth: 2 };
     const created = await post({
-      content: 'trace here',
+      content,
       gameId: 'g1',
       levelId: 'l1',
       type: 'warn',
@@ -231,11 +233,11 @@ describe('detail', () => {
     ];
 
     const data = (await (await get(`?id=${meta.id}`)).json()) as {
-      content: string;
+      content: unknown;
       gameId: string;
       type: string;
     };
-    expect(data.content).toBe('trace here');
+    expect(data.content).toEqual(content);
     expect(data.gameId).toBe('g1');
     expect(data.type).toBe('warn');
   });
@@ -249,7 +251,7 @@ describe('detail', () => {
     rows = [
       {
         id: 'x',
-        r2_key: 'logs/g/2026-01-01/x.txt',
+        r2_key: 'logs/g/2026-01-01/x.json',
         game_id: 'g',
         level_id: 'l',
         type: 't',
@@ -265,7 +267,7 @@ describe('detail', () => {
 describe('logKey', () => {
   it('groups by game then by UTC day', () => {
     expect(logKey('tlmn', 'abc', Date.UTC(2026, 11, 3, 23, 59))).toBe(
-      'logs/tlmn/2026-12-03/abc.txt',
+      'logs/tlmn/2026-12-03/abc.json',
     );
   });
 });
