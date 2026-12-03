@@ -11,11 +11,11 @@ function logFailure(status: number, body: unknown): void {
   console.warn(`[http ${status}] ${detail.slice(0, 300)}`);
 }
 
-export const json = (data: unknown, status = 200) => {
+export const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => {
   logFailure(status, data);
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
+    headers: { ...headers, 'content-type': 'application/json; charset=utf-8' },
   });
 };
 

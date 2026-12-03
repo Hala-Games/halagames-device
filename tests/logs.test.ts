@@ -33,6 +33,7 @@ vi.mock('../lib/d1.js', () => ({
 }));
 
 const { GET, POST } = await import('../api/logs.js');
+const { GET: RAW_GET, OPTIONS: RAW_OPTIONS } = await import('../api/logs-raw.js');
 const { logKey, prune, maybePrune, RETENTION_MS } = await import('../lib/logs.js');
 
 const KEY = 'ingest-key';
@@ -280,6 +281,58 @@ describe('GET error envelope', () => {
     expect(res.headers.get('content-type')).toContain('application/json');
     expect(((await res.json()) as { error: string }).error).toContain('D1_DATABASE_ID');
     spy.mockRestore();
+  });
+});
+
+describe('raw body route (public, for ?replay_data=)', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+  const raw = (id: string) => RAW_GET(new Request(`https://x/api/logs-raw?id=${id}`));
+
+  it('serves the body with no credentials at all', async () => {
+    const created = await post({ content: 'replay-blob', gameId: 'g', levelId: 'l', type: 't' });
+    const meta = (await created.json()) as { id: string; r2Key: string };
+    rows = [{ r2_key: meta.r2Key }];
+
+    const res = await raw(meta.id);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('replay-blob');
+    expect(res.headers.get('content-type')).toContain('text/plain');
+  });
+
+  it('sends the CORS header the replay page needs', async () => {
+    rows = [{ r2_key: 'logs/g/2026-01-01/x.txt' }];
+    objects.set('logs/g/2026-01-01/x.txt', 'body');
+    const res = await raw(ID);
+    expect(res.headers.get('access-control-allow-origin')).toBe('https://devices.hala-remote.com');
+
+    const pre = await RAW_OPTIONS();
+    expect(pre.status).toBe(204);
+    expect(pre.headers.get('access-control-allow-origin')).toBe('https://devices.hala-remote.com');
+  });
+
+  it('404s on an unknown id, and on one whose body expired', async () => {
+    rows = [];
+    expect((await raw(ID)).status).toBe(404);
+
+    rows = [{ r2_key: 'logs/g/2026-01-01/gone.txt' }];
+    expect((await raw(ID)).status).toBe(404);
+  });
+
+  it('rejects a malformed id before it costs a D1 query', async () => {
+    for (const bad of ['', 'nope', '../../devices.json', `${ID}x`]) {
+      expect((await raw(encodeURIComponent(bad))).status).toBe(404);
+    }
+    expect(statements).toHaveLength(0);
+  });
+
+  it('reads the R2 key from the row, never from the caller', async () => {
+    rows = [{ r2_key: 'logs/g/2026-01-01/x.txt' }];
+    objects.set('logs/g/2026-01-01/x.txt', 'body');
+    objects.set('keywords.json', 'SECRET');
+
+    expect(await (await raw(ID)).text()).toBe('body');
+    expect(statements[0].sql).toBe('SELECT r2_key FROM logs WHERE id = ?');
+    expect(statements[0].params).toEqual([ID]);
   });
 });
 

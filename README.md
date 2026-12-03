@@ -70,6 +70,7 @@ Nếu muốn 3 keyword kia cũng chặt như vậy thì xoá `*`, nhưng sẽ m�
 | `POST /api/logs` | `x-api-key` | ingest log: `{content, gameId, levelId, type}` |
 | `GET /api/logs` | Basic | listing: `page`, `limit`, `sort`, `gameId`, `levelId`, `type` |
 | `GET /api/logs/:id` | Basic | metadata + nội dung đọc lại từ R2 (rewrite sang `?id=`) |
+| `GET /api/logs/:id/raw` | **không** | body thuần cho `?replay_data=`, kèm CORS header |
 
 Keyword lưu trên R2 ở `keywords.json`; R2 strongly consistent nên ghi xong đọc lại ra ngay. R2 chưa có `keywords.json` → dùng `DEFAULT_KEYWORDS`. Xoá hết keyword của một list thì list đó rỗng, defaults không sống lại.
 
@@ -189,6 +190,23 @@ public static void SendLog(string content, string gameId, string levelId, string
 Xem log ở `https://halagames-device.vercel.app/#logs`, tab **Logs**, đăng nhập bằng `ADMIN_PASSWORD` (user để trống).
 
 
+## Nút Replay
+
+Mỗi dòng trong tab **Logs** có nút `Replay`, mở tab mới tới:
+
+```
+https://devices.hala-remote.com/webgames/BusBlockOut/index.html?mode=replay&replay_data=<raw url>
+```
+
+`<raw url>` là `https://halagames-device.vercel.app/api/logs/<id>/raw`, đã `encodeURIComponent` vì nó đi trong query.
+
+Bucket R2 vẫn private. Body được stream qua `api/logs-raw.ts` chứ không để browser đọc R2, nên **không cần set CORS trên bucket** — CORS header do function tự trả, allow origin `https://devices.hala-remote.com`.
+
+Route này **không có auth**: trang game là origin khác, không gửi được Basic credential. Nghĩa là ai biết log id thì đọc được log đó. Id là UUID v4 ngẫu nhiên và chỉ phát ra từ listing đã đăng nhập, nên không đoán được, nhưng link đã copy ra ngoài thì coi như công khai cho tới khi log hết 14 ngày.
+
+Hai thứ route này **không** làm: id sai format → 404 trước khi tốn một query D1; và R2 key luôn lấy từ row trong D1, không bao giờ từ caller, nên không thể trỏ nó sang `keywords.json` hay `devices.json`.
+
+
 ## Debug request lỗi
 
 Mọi response 4xx/5xx đều được build qua `json()`/`unauthorized()` trong `lib/auth.ts`, và chỗ đó ghi một dòng `console.warn`:
@@ -284,7 +302,7 @@ npm test
 npm run typecheck
 ```
 
-74 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+79 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

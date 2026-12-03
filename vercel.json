@@ -26,6 +26,10 @@
       "destination": "/api/devices"
     },
     {
+      "source": "/api/logs/:id/raw",
+      "destination": "/api/logs-raw?id=:id"
+    },
+    {
       "source": "/api/logs/:id",
       "destination": "/api/logs?id=:id"
     }

@@ -182,3 +182,18 @@ export async function detail(id: string): Promise<(LogMeta & { content: string |
   if (!row) return null;
   return { ...toMeta(row), content: await getText(row.r2_key) };
 }
+
+/** An id as `crypto.randomUUID` writes it. The raw route is public, so reject a
+ *  malformed id before it costs a D1 query. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Body only, for the public raw route. null when the id is unknown, malformed,
+ *  or the body has expired. The R2 key comes from the row, never from the caller,
+ *  so this cannot be pointed at devices.json or keywords.json. */
+export async function rawBody(id: string): Promise<string | null> {
+  if (!UUID_RE.test(id)) return null;
+  const res = await query<Pick<LogRow, 'r2_key'>>('SELECT r2_key FROM logs WHERE id = ?', [id]);
+  const row = res.results[0];
+  if (!row) return null;
+  return getText(row.r2_key);
+}

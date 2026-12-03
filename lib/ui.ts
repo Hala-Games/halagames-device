@@ -18,6 +18,8 @@ export const ADMIN_HTML = `<!doctype html>
   button{background:#2a2f3a;color:#e6e6e6;border:0;border-radius:6px;padding:5px 9px;cursor:pointer}
   button:hover{background:#39404e}
   button:disabled{opacity:.5;cursor:default}
+  a.btn{background:#2a2f3a;color:#e6e6e6;border-radius:6px;padding:5px 9px;text-decoration:none;display:inline-block}
+  a.btn:hover{background:#39404e}
   form{display:flex;gap:6px;margin-top:10px}
   input{flex:1;background:#0f1115;border:1px solid #2a2f3a;border-radius:6px;padding:6px 8px;color:#e6e6e6}
   .hits{font-size:12px;color:#9aa4b2;min-width:34px;text-align:right}
@@ -225,6 +227,14 @@ function fmtTime(ms) {
     ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
+/* The replay page reads the body over HTTP, so it gets the public raw route,
+   not the R2 key. encodeURIComponent because it travels as a query value. */
+const REPLAY_BASE = 'https://devices.hala-remote.com/webgames/BusBlockOut/index.html';
+function replayUrl(id) {
+  const raw = location.origin + '/api/logs/' + encodeURIComponent(id) + '/raw';
+  return REPLAY_BASE + '?mode=replay&replay_data=' + encodeURIComponent(raw);
+}
+
 function logsBusy(on) {
   document.querySelectorAll('#panel-logs button').forEach(b => b.disabled = on);
 }
@@ -267,6 +277,15 @@ async function loadLogs() {
       btn.textContent = 'Xem chi tiết';
       btn.onclick = () => openLog(row.id);
       td.appendChild(btn);
+      td.appendChild(document.createTextNode(' '));
+      /* An anchor, not window.open: middle-click and "copy link" keep working. */
+      const replay = document.createElement('a');
+      replay.textContent = 'Replay';
+      replay.className = 'btn';
+      replay.target = '_blank';
+      replay.rel = 'noopener';
+      replay.href = replayUrl(row.id);
+      td.appendChild(replay);
       tr.appendChild(td);
       tbody.appendChild(tr);
     }
