@@ -78,3 +78,26 @@ export async function getObject(key: string) {
     throw err;
   }
 }
+
+/** Write a plain-text object (used for log bodies under the `logs/` prefix). */
+export async function putText(key: string, text: string): Promise<void> {
+  await s3().send(
+    new PutObjectCommand({
+      Bucket: bucket(),
+      Key: key,
+      Body: text,
+      ContentType: 'text/plain; charset=utf-8',
+    }),
+  );
+}
+
+/** Read a plain-text object. Returns null when it is gone (expired by the lifecycle rule). */
+export async function getText(key: string): Promise<string | null> {
+  try {
+    const res = await s3().send(new GetObjectCommand({ Bucket: bucket(), Key: key }));
+    return await res.Body!.transformToString();
+  } catch (err) {
+    if (isMissing(err)) return null;
+    throw err;
+  }
+}

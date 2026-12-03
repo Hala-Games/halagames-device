@@ -1,0 +1,307 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+/** In-memory stand-ins for R2 and D1, so the handlers run without credentials. */
+const objects = new Map<string, string>();
+let statements: { sql: string; params: unknown[] }[] = [];
+/** Rows the fake D1 returns, newest first; each test sets what it needs. */
+let rows: Record<string, unknown>[] = [];
+let count = 0;
+
+vi.mock('../lib/store.js', () => ({
+  KEYWORDS_KEY: 'keywords.json',
+  DEVICES_KEY: 'devices.json',
+  LAST_RUN_KEY: 'last-run.json',
+  readJson: async () => null,
+  writeJson: async () => {},
+  getObject: async () => null,
+  putText: async (key: string, text: string) => void objects.set(key, text),
+  getText: async (key: string) => objects.get(key) ?? null,
+}));
+
+vi.mock('../lib/d1.js', () => ({
+  query: async (sql: string, params: unknown[] = []) => {
+    statements.push({ sql, params });
+    return { results: rows, success: true, meta: { changes: 7 } };
+  },
+  batch: async (list: { sql: string; params?: unknown[] }[]) => {
+    for (const s of list) statements.push({ sql: s.sql, params: s.params ?? [] });
+    return [
+      { results: [{ n: count }], success: true },
+      { results: rows, success: true },
+    ];
+  },
+}));
+
+const { GET, POST } = await import('../api/logs.js');
+const { logKey, prune, maybePrune, RETENTION_MS } = await import('../lib/logs.js');
+
+const KEY = 'ingest-key';
+const PASSWORD = 'secret-pw';
+const basic = `Basic ${Buffer.from(`admin:${PASSWORD}`).toString('base64')}`;
+
+const post = (body: unknown, headers: Record<string, string> = { 'x-api-key': KEY }) =>
+  POST(
+    new Request('https://x/api/logs', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    }),
+  );
+
+const get = (qs = '', auth = basic) =>
+  GET(new Request(`https://x/api/logs${qs}`, { headers: auth ? { authorization: auth } : {} }));
+
+const sql = () => statements.map((s) => s.sql).join('\n');
+
+beforeEach(() => {
+  objects.clear();
+  statements = [];
+  rows = [];
+  count = 0;
+  process.env.ADMIN_PASSWORD = PASSWORD;
+  process.env.LOG_INGEST_KEY = KEY;
+});
+
+afterEach(() => {
+  delete process.env.LOG_INGEST_KEY;
+});
+
+describe('ingest auth', () => {
+  it('rejects a missing or wrong x-api-key', async () => {
+    expect((await post({}, {})).status).toBe(401);
+    expect((await post({}, { 'x-api-key': 'nope' })).status).toBe(401);
+  });
+
+  it('rejects everything when LOG_INGEST_KEY is unset', async () => {
+    delete process.env.LOG_INGEST_KEY;
+    expect((await post({ content: 'x', gameId: 'g', levelId: 'l', type: 'crash' })).status).toBe(
+      401,
+    );
+  });
+
+  it('does not accept the admin password', async () => {
+    expect((await post({ content: 'x' }, { authorization: basic })).status).toBe(401);
+  });
+});
+
+describe('ingest', () => {
+  it('writes the body to R2 and one row to D1', async () => {
+    const res = await post({
+      content: 'boom\nstack',
+      gameId: 'tlmn',
+      levelId: 'lv_12',
+      type: 'crash',
+    });
+    expect(res.status).toBe(201);
+    const meta = (await res.json()) as { id: string; r2Key: string; createdAt: number };
+
+    expect(meta.r2Key).toMatch(/^logs\/tlmn\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.txt$/);
+    expect(objects.get(meta.r2Key)).toBe('boom\nstack');
+    expect(statements[0].sql).toContain('INSERT INTO logs');
+    expect(statements[0].params).toEqual([
+      meta.id,
+      meta.r2Key,
+      'tlmn',
+      'lv_12',
+      'crash',
+      meta.createdAt,
+    ]);
+  });
+
+  const ok = { content: 'x', gameId: 'g', levelId: 'l', type: 't' };
+  const bad: [string, Record<string, unknown>][] = [
+    ['content missing', { ...ok, content: undefined }],
+    ['content empty', { ...ok, content: '' }],
+    ['content too big', { ...ok, content: 'x'.repeat(32 * 1024 + 1) }],
+    ['content not a string', { ...ok, content: 123 }],
+    ['gameId missing', { ...ok, gameId: undefined }],
+    ['gameId blank', { ...ok, gameId: '  ' }],
+    ['gameId traversal', { ...ok, gameId: '../../etc' }],
+    ['gameId slash', { ...ok, gameId: 'a/b' }],
+    ['gameId not a string', { ...ok, gameId: 7 }],
+    ['levelId space', { ...ok, levelId: 'a b' }],
+    ['gameId too long', { ...ok, gameId: 'y'.repeat(65) }],
+    ['type missing', { ...ok, type: undefined }],
+    ['type blank', { ...ok, type: ' ' }],
+    ['type slash', { ...ok, type: 'a/b' }],
+    ['type not a string', { ...ok, type: 7 }],
+    ['type too long', { ...ok, type: 'z'.repeat(65) }],
+  ];
+  it.each(bad)('rejects %s', async (_label, body) => {
+    const res = await post(body);
+    expect(res.status).toBe(400);
+    expect(objects.size).toBe(0);
+    expect(statements).toHaveLength(0);
+  });
+});
+
+describe('cleanup', () => {
+  it('deletes rows older than the retention window', async () => {
+    const now = 1_700_000_000_000;
+    expect(await prune(now)).toBe(7);
+    expect(statements[0].sql).toBe('DELETE FROM logs WHERE created_at < ?');
+    expect(statements[0].params).toEqual([now - RETENTION_MS]);
+  });
+
+  it('only runs on the sampled fraction of writes', async () => {
+    await maybePrune(0.9);
+    expect(statements).toHaveLength(0);
+    await maybePrune(0.01);
+    expect(sql()).toContain('DELETE FROM logs');
+  });
+});
+
+describe('listing', () => {
+  it('needs the admin password, not the ingest key', async () => {
+    expect((await get('', '')).status).toBe(401);
+    expect((await get('', 'Basic bad')).status).toBe(401);
+  });
+
+  it('defaults to newest first, 20 per page, within the retention window', async () => {
+    count = 45;
+    rows = [{ id: 'a', r2_key: 'k', game_id: 'g', level_id: 'l', type: 't', created_at: 1 }];
+    const data = (await get()).json() as unknown as Promise<{
+      total: number;
+      totalPages: number;
+      limit: number;
+      items: { id: string }[];
+    }>;
+    const out = await data;
+    expect(out.total).toBe(45);
+    expect(out.totalPages).toBe(3);
+    expect(out.limit).toBe(20);
+    expect(out.items[0].id).toBe('a');
+    expect(sql()).toContain('ORDER BY created_at DESC, id DESC');
+    expect(sql()).toContain('created_at >= ?');
+    expect(statements[1].params.slice(-2)).toEqual([20, 0]);
+  });
+
+  it('clamps limit and page, and whitelists sort', async () => {
+    await get('?limit=999&page=-3&sort=asc');
+    expect(sql()).toContain('ORDER BY created_at ASC, id ASC');
+    expect(statements[1].params.slice(-2)).toEqual([100, 0]);
+
+    statements = [];
+    await get('?sort=; DROP TABLE logs');
+    expect(sql()).toContain('ORDER BY created_at DESC');
+    expect(sql()).not.toContain('DROP');
+  });
+
+  it('binds the filters and escapes LIKE wildcards', async () => {
+    await get('?gameId=100%25_win&levelId=lv&type=crash');
+    expect(sql()).toContain("game_id LIKE ? ESCAPE '\\'");
+    expect(sql()).toContain("type LIKE ? ESCAPE '\\'");
+    expect(statements[1].params).toContain('%100\\%\\_win%');
+    expect(statements[1].params).toContain('%lv%');
+    expect(statements[1].params).toContain('%crash%');
+  });
+
+  it('omits an empty filter from the WHERE clause', async () => {
+    await get('?gameId=&levelId=&type=');
+    expect(sql()).not.toContain('game_id LIKE');
+    expect(sql()).not.toContain('level_id LIKE');
+    expect(sql()).not.toContain('type LIKE');
+  });
+
+  it('rejects a type filter past the 50-byte LIKE limit', async () => {
+    const res = await get(`?type=${'a'.repeat(49)}`);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('type filter too long');
+  });
+});
+
+describe('detail', () => {
+  it('returns the metadata plus the body read back from R2', async () => {
+    const created = await post({
+      content: 'trace here',
+      gameId: 'g1',
+      levelId: 'l1',
+      type: 'warn',
+    });
+    const meta = (await created.json()) as { id: string; r2Key: string };
+    rows = [
+      {
+        id: meta.id,
+        r2_key: meta.r2Key,
+        game_id: 'g1',
+        level_id: 'l1',
+        type: 'warn',
+        created_at: 123,
+      },
+    ];
+
+    const data = (await (await get(`?id=${meta.id}`)).json()) as {
+      content: string;
+      gameId: string;
+      type: string;
+    };
+    expect(data.content).toBe('trace here');
+    expect(data.gameId).toBe('g1');
+    expect(data.type).toBe('warn');
+  });
+
+  it('404s on an unknown id', async () => {
+    rows = [];
+    expect((await get('?id=nope')).status).toBe(404);
+  });
+
+  it('404s when the row outlived its R2 body', async () => {
+    rows = [
+      {
+        id: 'x',
+        r2_key: 'logs/g/2026-01-01/x.txt',
+        game_id: 'g',
+        level_id: 'l',
+        type: 't',
+        created_at: 1,
+      },
+    ];
+    const res = await get('?id=x');
+    expect(res.status).toBe(404);
+    expect((await res.json()).error).toBe('body expired');
+  });
+});
+
+describe('logKey', () => {
+  it('groups by game then by UTC day', () => {
+    expect(logKey('tlmn', 'abc', Date.UTC(2026, 11, 3, 23, 59))).toBe(
+      'logs/tlmn/2026-12-03/abc.txt',
+    );
+  });
+});
+
+describe('GET error envelope', () => {
+  it('reports a thrown D1 error as JSON, so the admin tab can show it', async () => {
+    const d1 = await import('../lib/d1.js');
+    const spy = vi.spyOn(d1, 'batch').mockRejectedValueOnce(new Error('missing env D1_DATABASE_ID'));
+    const res = await get();
+    expect(res.status).toBe(502);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(((await res.json()) as { error: string }).error).toContain('D1_DATABASE_ID');
+    spy.mockRestore();
+  });
+});
+
+describe("D1's 50-byte LIKE pattern limit", () => {
+  it('accepts a filter that fits', async () => {
+    const res = await get(`?gameId=${'a'.repeat(40)}`);
+    expect(res.status).toBe(200);
+    expect(statements[1].params).toContain(`%${'a'.repeat(40)}%`);
+  });
+
+  it('rejects one that does not, instead of letting D1 fail the query', async () => {
+    const res = await get(`?levelId=${'a'.repeat(49)}`);
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toContain('levelId filter too long');
+  });
+
+  it('counts bytes, not characters, so multi-byte input is capped too', async () => {
+    const res = await get(`?gameId=${encodeURIComponent('đ'.repeat(25))}`);
+    expect(res.status).toBe(400);
+  });
+
+  it('counts the escape characters an input adds', async () => {
+    const res = await get(`?gameId=${encodeURIComponent('%'.repeat(25))}`);
+    expect(res.status).toBe(400);
+  });
+});

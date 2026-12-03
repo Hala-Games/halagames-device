@@ -2,7 +2,11 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
     "api/refresh.ts": {
-      "experimentalTriggers": [{ "type": "schedule/v1beta" }]
+      "experimentalTriggers": [
+        {
+          "type": "schedule/v1beta"
+        }
+      ]
     }
   },
   "schedules": {
@@ -13,7 +17,17 @@
     }
   },
   "rewrites": [
-    { "source": "/", "destination": "/api/admin" },
-    { "source": "/devices.json", "destination": "/api/devices" }
+    {
+      "source": "/",
+      "destination": "/api/admin"
+    },
+    {
+      "source": "/devices.json",
+      "destination": "/api/devices"
+    },
+    {
+      "source": "/api/logs/:id",
+      "destination": "/api/logs?id=:id"
+    }
   ]
 }

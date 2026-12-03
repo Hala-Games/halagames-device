@@ -14,7 +14,7 @@ vi.mock('../lib/store.js', () => ({
     store.has(key) ? { body: new ReadableStream(), etag: '"x"', length: 1 } : null,
 }));
 
-const { GET, POST } = await import('./admin.js');
+const { GET, POST } = await import('../api/admin.js');
 
 const PASSWORD = 'secret-pw';
 const basic = (pw: string) => `Basic ${Buffer.from(`admin:${pw}`).toString('base64')}`;

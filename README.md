@@ -1,8 +1,11 @@
 # halagames-device
 
-Vercel Function: lấy danh sách Android device từ Google, phân loại theo keyword marketing name, ghi JSON lên **Cloudflare R2**.
+Hai tính năng, một project Vercel, một trang admin hai tab:
 
-Compute chạy trên Vercel (không bị cap 10ms CPU như Cloudflare Workers Free), output vẫn nằm trên R2 qua S3 API.
+1. **Device lists** — lấy Android device từ Google, phân loại theo keyword marketing name, ghi JSON lên **Cloudflare R2**.
+2. **Logs** — nhận log từ game client, nội dung vào **R2** (`logs/**`), metadata vào **Cloudflare D1** để listing / filter / sort.
+
+Compute chạy trên Vercel (không bị cap 10ms CPU như Cloudflare Workers Free), storage vẫn là Cloudflare.
 
 ## Luồng
 
@@ -64,12 +67,56 @@ Nếu muốn 3 keyword kia cũng chặt như vậy thì xoá `*`, nhưng sẽ m�
 | `GET /api/admin?action=preview` | Basic | số model khớp của từng keyword (phát hiện keyword chết) |
 | `POST /api/admin` | Basic | `{action:"add"\|"delete", list, keyword}` hoặc `{action:"run"}` |
 | `api/refresh.ts` | — | target của Schedule, không có URL public |
+| `POST /api/logs` | `x-api-key` | ingest log: `{content, gameId, levelId, type}` |
+| `GET /api/logs` | Basic | listing: `page`, `limit`, `sort`, `gameId`, `levelId`, `type` |
+| `GET /api/logs/:id` | Basic | metadata + nội dung đọc lại từ R2 (rewrite sang `?id=`) |
 
 Keyword lưu trên R2 ở `keywords.json`; R2 strongly consistent nên ghi xong đọc lại ra ngay. R2 chưa có `keywords.json` → dùng `DEFAULT_KEYWORDS`. Xoá hết keyword của một list thì list đó rỗng, defaults không sống lại.
 
 `POST /api/admin` đọc-sửa-ghi cả list, nên hai người sửa cùng lúc có thể mất một thay đổi. Một admin thì không sao.
 
 Auth = HTTP Basic, chỉ check password (user bỏ qua) bằng `crypto.timingSafeEqual`. POST bắt buộc `content-type: application/json` để browser không replay credential từ site khác.
+
+
+## Logs
+
+### Luồng
+
+Game client `POST /api/logs` với header `x-api-key` → ghi nội dung lên R2 → insert metadata vào D1.
+
+```
+logs/{gameId}/{YYYY-MM-DD}/{uuid}.txt
+```
+
+Một cấp `gameId` rồi một cấp ngày, nên mở R2 ra xem theo game không bị lẫn. Prefix `logs/` cố định để lifecycle rule bám vào.
+
+Ghi R2 trước, D1 sau. R2 lỗi thì không có row rác; D1 lỗi thì object mồ côi, 14 ngày sau lifecycle tự xoá.
+
+### Bảng D1
+
+`schema.sql`: `id`, `r2_key`, `game_id`, `level_id`, `type`, `created_at` (epoch millisecond). Index dẫn đầu bằng `created_at` vì mọi truy vấn đều sort theo thời gian; thêm `(game_id, created_at)`, `(level_id, created_at)`, `(type, created_at)` cho filter.
+
+### Dọn D1
+
+Không có schedule riêng. 5% số request ghi sẽ chạy `DELETE FROM logs WHERE created_at < ?` với mốc 14 ngày (`lib/logs.ts`, `CLEANUP_PROBABILITY`). Lỗi dọn không làm fail request ingest.
+
+Ở ~1000 log/ngày bảng dừng quanh 14.000 dòng. Listing còn thêm `created_at >= cutoff` nên row sót cũng không hiện ra, không bao giờ click vào một log mà R2 đã xoá.
+
+### Giới hạn và kiểm tra đầu vào
+
+| thứ | giới hạn | lý do |
+|---|---|---|
+| `content` | 32 KiB | spec ~5KB; cap để key bị lộ không nhồi được file lớn |
+| `gameId`, `levelId`, `type` khi ingest | `[A-Za-z0-9._-]`, ≤ 64 ký tự, bắt buộc | `gameId` đi vào R2 key, chặn `/` và `..` |
+| chuỗi filter | pattern sau escape ≤ 50 byte | [D1 cap LIKE pattern ở 50 byte](https://developers.cloudflare.com/d1/platform/limits/); dài hơn thì trả 400 thay vì để D1 fail |
+| `limit` | 1–100, mặc định 20 | |
+| `sort` | chỉ `asc`/`desc` | whitelist, không nội suy vào SQL |
+
+Filter dùng `LIKE ? ESCAPE '\'` và escape `%` `_` `\` trong input, nên gõ `100%` là tìm chuỗi `100%` chứ không thành wildcard. Giới hạn 50 byte tính theo **byte** nên tiếng Việt có dấu hết chỗ nhanh hơn; ô input đặt `maxlength=40` để dùng bình thường không chạm trần.
+
+### Phân trang
+
+Offset (`page` + `LIMIT/OFFSET`) kèm `COUNT(*)`, hai câu gộp vào một D1 batch nên chỉ 1 round trip. Bảng ~14k dòng thì offset không thành vấn đề; nếu sau này giữ lâu hơn thì đổi sang cursor theo `created_at`.
 
 ## Setup
 
@@ -80,14 +127,34 @@ R2 (Cloudflare dashboard → R2):
 npx wrangler r2 bucket create halagames-device
 ```
 
-Tạo R2 API token (dashboard → R2 → Manage API Tokens, quyền Object Read & Write cho bucket này), rồi set env trên Vercel:
+Tạo R2 API token (dashboard → R2 → Manage API Tokens, quyền Object Read & Write cho bucket này).
+
+D1:
+
+```bash
+npx wrangler d1 create halagames-logs          # in ra database_id
+npx wrangler d1 execute halagames-logs --remote --file=schema.sql
+```
+
+Tạo thêm một Cloudflare API token (dashboard → My Profile → API Tokens → Create Token → Custom), permission **Account → D1 → Edit**. Token R2 ở trên là access key S3, không dùng được cho D1.
+
+Lifecycle rule cho log, phải scope đúng prefix (xem cảnh báo ở mục Lưu ý):
+
+```bash
+# cú pháp: lifecycle add <bucket> [name] [prefix] — name và prefix là positional, không phải flag
+npx wrangler r2 bucket lifecycle add halagames-device expire-logs logs/ --expire-days 14
+npx wrangler r2 bucket lifecycle list halagames-device   # xác nhận prefix đúng là logs/
+```
+
+Set env trên Vercel:
 
 ```bash
 npm install
 npx vercel login
 npx vercel link
 
-for v in ADMIN_PASSWORD R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+for v in ADMIN_PASSWORD R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET \
+         CLOUDFLARE_API_TOKEN D1_DATABASE_ID LOG_INGEST_KEY; do
   npx vercel env add $v production
 done
 
@@ -100,7 +167,12 @@ Local: `cp .env.example .env.local`, điền giá trị, rồi `npx vercel dev`.
 
 ## Lưu ý
 
-- **Chưa deploy, chưa tạo bucket, chưa set env.** Tên bucket `halagames-device` là tôi tự đặt.
+- **Lifecycle rule phải scope vào prefix `logs/`.** Rule áp cho cả bucket sẽ xoá luôn `keywords.json` sau 14 ngày, và `getKeywords()` âm thầm rơi về `DEFAULT_KEYWORDS` — mất sạch keyword đã chỉnh tay, không có cảnh báo. `devices.json` thì 12 tiếng sau tự sinh lại.
+- `LOG_INGEST_KEY` nằm trong game client nên coi như đã lộ. Nó chỉ cho phép ghi, không đọc được log của ai. Chặn thiệt hại bằng cap 32 KiB + lifecycle 14 ngày; muốn chặt hơn thì thêm rate limit hoặc đổi sang token ngắn hạn.
+- **Trần ingest trên D1 Free: 100.000 row ghi/ngày** (5 triệu row đọc/ngày, 5 GB storage, database tối đa 500 MB — [pricing](https://developers.cloudflare.com/d1/platform/pricing/), [limits](https://developers.cloudflare.com/d1/platform/limits/)). Một log là một `INSERT` = 1 row ghi, nên ~100k log/ngày là trần cứng. `DELETE` lúc dọn cũng tính là row ghi.
+- Ingest đi qua Cloudflare REST API nên còn chịu rate limit chung của API đó ([docs](https://developers.cloudflare.com/fundamentals/api/reference/limits/) — chưa đo thực tế). Nếu burst cao thì chuyển riêng phần ingest sang một Cloudflare Worker binding D1 + R2 trực tiếp: bỏ được cả REST lẫn invocation Vercel.
+- `public/` là output directory của Vercel. Không có nó thì Vercel publish cả repo thành static và `lib/*.ts`, `schema.sql` đọc được qua URL.
+- **Chưa deploy, chưa tạo D1.** Bucket `halagames-device` và 5 env của phần device đã set trên production. Còn thiếu đúng 3 env: `CLOUDFLARE_API_TOKEN`, `D1_DATABASE_ID`, `LOG_INGEST_KEY`. Tên database `halagames-logs` là tôi tự đặt.
 - Schedule trên Vercel **Hobby luôn có jitter 15 phút**, nên giờ chạy lệch tới 15 phút so với 08:00/20:00. Pro mặc định jitter 1 phút.
 - Schedule mới **active ở production, inactive ở Preview**. Đổi tên schedule = xoá cái cũ và tạo mới (mất history), nên giữ nguyên tên `device-refresh`.
 - `function: "api/refresh"` là **build output path**, không phải tên file nguồn. Đổi chỗ file thì phải sửa `vercel.json`.
@@ -114,12 +186,20 @@ Local: `cp .env.example .env.local`, điền giá trị, rồi `npx vercel dev`.
 ## Test
 
 ```bash
-npm test        # vitest 13 test: decode, parse CSV, rule khớp keyword, guard, normalize
+npm test
 npm run typecheck
 ```
 
-27 test: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `api/admin.test.ts` mock `lib/store.ts` bằng Map nên chạy không cần credential.
+65 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
-Đã chạy pipeline thật trên CSV live (fetch + parse + match): 54746 dòng → flagship 305, expensive 1413, bad 15.
+`tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 
-**Chưa test**: ghi lên R2 thật (`lib/store.ts`), `vercel dev`, `vercel build` — đều cần credential/login. Hai chỗ rủi ro khi deploy lần đầu: (1) import tương đối dùng đuôi `.js` cho file `.ts` — đúng cả khi Vercel bundle lẫn khi chạy ESM thuần, nhưng chưa chạy qua `vercel build`; (2) `@aws-sdk/client-s3` với R2 đã set `requestChecksumCalculation: 'WHEN_REQUIRED'` để tránh CRC32 header, chưa đối chiếu với R2 thật.
+Test mock `lib/store.ts` và `lib/d1.ts` bằng Map nên chạy không cần credential. Test nằm ngoài `api/` vì Vercel build mọi file trong `api/` thành function; `vitest.config.ts` loại `.vercel/**` vì `vercel build` nhân bản repo vào đó.
+
+Đã chạy pipeline device thật trên CSV live (fetch + parse + match): 54746 dòng → flagship 305, expensive 1413, bad 15.
+
+`vercel build` chạy sạch: ra đúng 4 function (`admin`, `devices`, `logs`, `refresh`), không có file test nào thành function, import đuôi `.js` hoạt động, rewrite `/api/logs/:id` có trong `.vercel/output/config.json`.
+
+SQL trong `schema.sql` đã chạy thật trên `node:sqlite`: bind dạng string vẫn vào cột INTEGER đúng (column affinity), `LIMIT '2' OFFSET '2'` chạy, escape LIKE chặn `lv_1` ăn lan sang `lvX1`, prune xoá đúng row quá 14 ngày.
+
+**Chưa test**: ghi lên R2 thật (`lib/store.ts`), D1 thật qua REST (`lib/d1.ts`), `vercel dev` — đều cần credential. Hai chỗ rủi ro khi deploy lần đầu: (1) import tương đối dùng đuôi `.js` cho file `.ts` — đúng cả khi Vercel bundle lẫn khi chạy ESM thuần, nhưng chưa chạy qua `vercel build`; (2) `@aws-sdk/client-s3` với R2 đã set `requestChecksumCalculation: 'WHEN_REQUIRED'` để tránh CRC32 header, chưa đối chiếu với R2 thật.

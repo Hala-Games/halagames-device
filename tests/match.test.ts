@@ -8,7 +8,7 @@ import {
   matchesKeyword,
   normalizeKeywords,
   parseCsv,
-} from './match.js';
+} from '../lib/match.js';
 
 function utf16le(text: string): ArrayBuffer {
   const out = new Uint8Array(2 + text.length * 2);

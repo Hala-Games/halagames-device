@@ -1,4 +1,3 @@
-import { timingSafeEqual } from 'node:crypto';
 import {
   CSV_URL,
   LIST_NAMES,
@@ -9,35 +8,7 @@ import {
 } from '../lib/match.js';
 import { getKeywords, getLastRun, refresh, saveKeywords } from '../lib/refresh.js';
 import { ADMIN_HTML } from '../lib/ui.js';
-
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), {
-    status,
-    headers: { 'content-type': 'application/json; charset=utf-8' },
-  });
-
-const unauthorized = () =>
-  new Response('Unauthorized', {
-    status: 401,
-    headers: { 'WWW-Authenticate': 'Basic realm="halagames-device", charset="UTF-8"' },
-  });
-
-function authorized(req: Request): boolean {
-  const expected = process.env.ADMIN_PASSWORD;
-  const header = req.headers.get('authorization') ?? '';
-  if (!expected || !header.startsWith('Basic ')) return false;
-  let decoded: string;
-  try {
-    decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
-  } catch {
-    return false;
-  }
-  const sep = decoded.indexOf(':');
-  if (sep < 0) return false;
-  const got = Buffer.from(decoded.slice(sep + 1), 'utf8');
-  const want = Buffer.from(expected, 'utf8');
-  return got.length === want.length && timingSafeEqual(got, want);
-}
+import { authorized, json, unauthorized } from '../lib/auth.js';
 
 export async function GET(req: Request) {
   if (!authorized(req)) return unauthorized();
