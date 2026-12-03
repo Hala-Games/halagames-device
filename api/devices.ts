@@ -1,15 +1,11 @@
+import { json } from '../lib/auth.js';
 import { DEVICES_KEY, getObject } from '../lib/store.js';
 
 /** Public read of the generated list. Cached at the CDN so client traffic does not
  *  hit R2 or this function on every request. */
 export async function GET() {
   const obj = await getObject(DEVICES_KEY);
-  if (!obj) {
-    return new Response(JSON.stringify({ error: 'not generated yet' }), {
-      status: 404,
-      headers: { 'content-type': 'application/json; charset=utf-8' },
-    });
-  }
+  if (!obj) return json({ error: 'not generated yet' }, 404);
   return new Response(obj.body as unknown as ReadableStream, {
     headers: {
       'content-type': 'application/json; charset=utf-8',

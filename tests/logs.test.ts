@@ -284,6 +284,29 @@ describe('GET error envelope', () => {
   });
 });
 
+describe('failure logging', () => {
+  it('logs the reason for a 4xx, so Runtime Logs says more than the status', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await post({ content: { a: 1 }, gameId: 'g', levelId: 'l', type: 'a/b' });
+      expect(warn.mock.calls[0][0]).toContain('[http 400]');
+      expect(warn.mock.calls[0][0]).toContain('type allows only');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('says nothing on a 2xx', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await post({ content: { a: 1 }, gameId: 'g', levelId: 'l', type: 't' });
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
+
 describe("D1's 50-byte LIKE pattern limit", () => {
   it('accepts a filter that fits', async () => {
     const res = await get(`?gameId=${'a'.repeat(40)}`);

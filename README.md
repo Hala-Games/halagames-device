@@ -194,6 +194,29 @@ public static void SendLog(string contentJson, string gameId, string levelId, st
 Xem log ở `https://halagames-device.vercel.app/#logs`, tab **Logs**, đăng nhập bằng `ADMIN_PASSWORD` (user để trống).
 
 
+## Debug request lỗi
+
+Mọi response 4xx/5xx đều được build qua `json()`/`unauthorized()` trong `lib/auth.ts`, và chỗ đó ghi một dòng `console.warn`:
+
+```
+[http 400] {"error":"type allows only A-Z a-z 0-9 . _ -"}
+[http 401] basic auth missing or wrong
+[http 502] {"error":"missing env D1_DATABASE_ID"}
+```
+
+Vercel tự log method + path + status cho mỗi invocation rồi, nên dòng này chỉ bổ sung **lý do** — hai thứ nằm cùng một invocation trong Runtime Logs.
+
+Xem ở Vercel dashboard → project → **Logs**, hoặc:
+
+```bash
+vercel logs halagames-device.vercel.app
+```
+
+Chỉ log status và body lỗi của chính mình. **Không log header và không log request body** — đó là nơi chứa `x-api-key` và `Authorization`. Nếu sau này cần thêm field vào log, đừng thêm từ hai nguồn đó.
+
+Hobby plan giữ runtime log rất ngắn (vài giờ) và không có Observability Plus, nên đây là để debug lúc tích hợp, không phải để audit lâu dài.
+
+
 ## Setup
 
 R2 (Cloudflare dashboard → R2):
@@ -266,7 +289,7 @@ npm test
 npm run typecheck
 ```
 
-73 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+75 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

@@ -1,16 +1,31 @@
 import { timingSafeEqual } from 'node:crypto';
 
-export const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), {
+/** Vercel already logs method, path and status for every invocation, but not the
+ *  reason, so a 400 is indistinguishable from any other 400 in Runtime Logs.
+ *  Every failing response in this project is built here, so one line covers all
+ *  of them. Only the status and our own error body are logged — never a header
+ *  or a request body, because those carry the credentials. */
+function logFailure(status: number, body: unknown): void {
+  if (status < 400) return;
+  const detail = typeof body === 'string' ? body : JSON.stringify(body);
+  console.warn(`[http ${status}] ${detail.slice(0, 300)}`);
+}
+
+export const json = (data: unknown, status = 200) => {
+  logFailure(status, data);
+  return new Response(JSON.stringify(data), {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8' },
   });
+};
 
-export const unauthorized = () =>
-  new Response('Unauthorized', {
+export const unauthorized = () => {
+  logFailure(401, 'basic auth missing or wrong');
+  return new Response('Unauthorized', {
     status: 401,
     headers: { 'WWW-Authenticate': 'Basic realm="halagames-device", charset="UTF-8"' },
   });
+};
 
 /** Constant-time compare of two secrets given as strings. */
 function secretEquals(got: string, expected: string): boolean {
