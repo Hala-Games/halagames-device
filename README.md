@@ -67,7 +67,7 @@ Nếu muốn 3 keyword kia cũng chặt như vậy thì xoá `*`, nhưng sẽ m�
 | `GET /api/admin?action=preview` | Basic | số model khớp của từng keyword (phát hiện keyword chết) |
 | `POST /api/admin` | Basic | `{action:"add"\|"delete", list, keyword}` hoặc `{action:"run"}` |
 | `api/refresh.ts` | — | target của Schedule, không có URL public |
-| `POST /api/logs` | `x-api-key` | ingest log: `{content: {...}, gameId, levelId, type}` |
+| `POST /api/logs` | `x-api-key` | ingest log: `{content, gameId, levelId, type}` |
 | `GET /api/logs` | Basic | listing: `page`, `limit`, `sort`, `gameId`, `levelId`, `type` |
 | `GET /api/logs/:id` | Basic | metadata + nội dung đọc lại từ R2 (rewrite sang `?id=`) |
 
@@ -85,7 +85,7 @@ Auth = HTTP Basic, chỉ check password (user bỏ qua) bằng `crypto.timingSaf
 Game client `POST /api/logs` với header `x-api-key` → ghi nội dung lên R2 → insert metadata vào D1.
 
 ```
-logs/{gameId}/{YYYY-MM-DD}/{uuid}.json
+logs/{gameId}/{YYYY-MM-DD}/{uuid}.txt
 ```
 
 Một cấp `gameId` rồi một cấp ngày, nên mở R2 ra xem theo game không bị lẫn. Prefix `logs/` cố định để lifecycle rule bám vào.
@@ -106,7 +106,7 @@ Không có schedule riêng. 5% số request ghi sẽ chạy `DELETE FROM logs WH
 
 | thứ | giới hạn | lý do |
 |---|---|---|
-| `content` | JSON object, 32 KiB sau serialize | spec ~5KB; cap để key bị lộ không nhồi được file lớn |
+| `content` | 32 KiB | spec ~5KB; cap để key bị lộ không nhồi được file lớn |
 | `gameId`, `levelId`, `type` khi ingest | `[A-Za-z0-9._-]`, ≤ 64 ký tự, bắt buộc | `gameId` đi vào R2 key, chặn `/` và `..` |
 | chuỗi filter | pattern sau escape ≤ 50 byte | [D1 cap LIKE pattern ở 50 byte](https://developers.cloudflare.com/d1/platform/limits/); dài hơn thì trả 400 thay vì để D1 fail |
 | `limit` | 1–100, mặc định 20 | |
@@ -126,27 +126,24 @@ POST https://halagames-device.vercel.app/api/logs
 x-api-key: <LOG_INGEST_KEY>
 content-type: application/json
 
-{"content": {"msg": "boom", "stack": ["Foo.Update()"], "fps": 11},
- "gameId": "tlmn", "levelId": "lv_12", "type": "crash"}
+{"content": "...", "gameId": "tlmn", "levelId": "lv_12", "type": "crash"}
 ```
 
 Cả 4 field đều bắt buộc.
 
 | field | kiểu | giới hạn |
 |---|---|---|
-| `content` | JSON object (hoặc array) | không nhận string/number/bool/null; ≤ 32768 byte UTF-8 sau khi serialize |
+| `content` | string | không rỗng, ≤ 32768 byte UTF-8 (~32 KiB) |
 | `gameId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `levelId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `type` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
-
-`content` là object tự do, server không nhìn vào bên trong — nó được ghi nguyên văn thành một file `.json` trên R2. Muốn gửi một chuỗi thì bọc lại: `{"content": {"msg": "..."}}`.
 
 Ba field `gameId`/`levelId`/`type` không nhận khoảng trắng, `/`, tiếng Việt có dấu hay ký tự lạ. Sai một field là cả request bị từ chối, không có log nào được ghi. `type` là chuỗi tự do, không phải enum: client tự quy ước (`crash`, `net_error`, `desync`…), miễn hợp regex.
 
 Thành công trả `201`:
 
 ```json
-{"id":"<uuid>","gameId":"tlmn","levelId":"lv_12","type":"crash","createdAt":1764745200000,"r2Key":"logs/tlmn/2026-12-03/<uuid>.json"}
+{"id":"<uuid>","gameId":"tlmn","levelId":"lv_12","type":"crash","createdAt":1764745200000,"r2Key":"logs/tlmn/2026-12-03/<uuid>.txt"}
 ```
 
 Thất bại trả `400 {"error":"..."}` (sai input) hoặc `401` (sai/thiếu `x-api-key`). Log giữ **14 ngày** rồi tự xoá.
@@ -163,17 +160,15 @@ using UnityEngine.Networking;
 const string LOG_URL = "https://halagames-device.vercel.app/api/logs";
 const string LOG_KEY = "<LOG_INGEST_KEY>";
 
-// contentJson là một JSON object đã serialize, ví dụ JsonUtility.ToJson(myCrashData).
-// gameId/levelId/type chỉ nhận [A-Za-z0-9._-] nên không cần escape.
-public static void SendLog(string contentJson, string gameId, string levelId, string type)
+[System.Serializable]
+class LogBody { public string content, gameId, levelId, type; }
+
+public static void SendLog(string content, string gameId, string levelId, string type)
 {
-    var json = "{\"content\":" + contentJson
-             + ",\"gameId\":\"" + gameId + "\""
-             + ",\"levelId\":\"" + levelId + "\""
-             + ",\"type\":\"" + type + "\"}";
+    var body = new LogBody { content = content, gameId = gameId, levelId = levelId, type = type };
     var req = new UnityWebRequest(LOG_URL, "POST")
     {
-        uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(json)),
+        uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(body))),
         downloadHandler = new DownloadHandlerBuffer(),
         timeout = 10,
     };
@@ -289,7 +284,7 @@ npm test
 npm run typecheck
 ```
 
-75 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+74 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

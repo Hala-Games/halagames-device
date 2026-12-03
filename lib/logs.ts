@@ -1,5 +1,5 @@
 import { batch, query } from './d1.js';
-import { readJson, writeJson } from './store.js';
+import { getText, putText } from './store.js';
 
 /** Log bodies expire from R2 after this long (the bucket lifecycle rule owns the deletion).
  *  Listing applies the same cutoff so a row never outlives its body in the UI. */
@@ -60,10 +60,10 @@ export function validField(value: unknown, name: string): string {
   return v;
 }
 
-/** logs/{gameId}/{YYYY-MM-DD}/{id}.json — one level per game keeps a day's listing small. */
+/** logs/{gameId}/{YYYY-MM-DD}/{id}.txt — one level per game keeps a day's listing small. */
 export function logKey(gameId: string, id: string, at: number): string {
   const day = new Date(at).toISOString().slice(0, 10);
-  return `${LOG_PREFIX}/${gameId}/${day}/${id}.json`;
+  return `${LOG_PREFIX}/${gameId}/${day}/${id}.txt`;
 }
 
 /** Escape the LIKE wildcards so a keyword containing % or _ is matched literally.
@@ -83,11 +83,10 @@ export async function ingest(input: {
   levelId: unknown;
   type: unknown;
 }): Promise<LogMeta> {
-  if (typeof input.content !== 'object' || input.content === null) {
-    throw new BadRequest('content must be a JSON object');
+  if (typeof input.content !== 'string' || input.content === '') {
+    throw new BadRequest('content must be a non-empty string');
   }
-  // Measure what actually lands in R2, not the shape of the object.
-  if (Buffer.byteLength(JSON.stringify(input.content), 'utf8') > MAX_CONTENT_BYTES) {
+  if (Buffer.byteLength(input.content, 'utf8') > MAX_CONTENT_BYTES) {
     throw new BadRequest(`content larger than ${MAX_CONTENT_BYTES} bytes`);
   }
   const gameId = validField(input.gameId, 'gameId');
@@ -99,7 +98,7 @@ export async function ingest(input: {
   const r2Key = logKey(gameId, id, createdAt);
 
   // R2 first: an orphan object expires on its own, while an orphan row is a broken detail view.
-  await writeJson(r2Key, input.content);
+  await putText(r2Key, input.content);
   await query(
     'INSERT INTO logs (id, r2_key, game_id, level_id, type, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     [id, r2Key, gameId, levelId, type, createdAt],
@@ -174,12 +173,12 @@ export async function list(q: ListQuery, now = Date.now()) {
 }
 
 /** Metadata plus the body read back from R2. null when the id is unknown. */
-export async function detail(id: string): Promise<(LogMeta & { content: unknown }) | null> {
+export async function detail(id: string): Promise<(LogMeta & { content: string | null }) | null> {
   const res = await query<LogRow>(
     `SELECT ${COLS} FROM logs WHERE id = ?`,
     [id],
   );
   const row = res.results[0];
   if (!row) return null;
-  return { ...toMeta(row), content: await readJson(row.r2_key) };
+  return { ...toMeta(row), content: await getText(row.r2_key) };
 }
