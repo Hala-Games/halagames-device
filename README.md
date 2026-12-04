@@ -96,7 +96,7 @@ Ghi R2 trước, D1 sau. R2 lỗi thì không có row rác; D1 lỗi thì object
 
 ### Bảng D1
 
-`schema.sql`: `id`, `r2_key`, `game_id`, `level_id`, `type`, `created_at` (epoch millisecond). Index dẫn đầu bằng `created_at` vì mọi truy vấn đều sort theo thời gian; thêm `(game_id, created_at)`, `(level_id, created_at)`, `(type, created_at)` cho filter.
+`schema.sql`: `id`, `r2_key`, `game_id`, `level_id`, `type`, `draft`, `confirmed_at`, `created_at` (epoch millisecond). Index dẫn đầu bằng `created_at` vì mọi truy vấn đều sort theo thời gian; thêm `(game_id, created_at)`, `(level_id, created_at)`, `(type, created_at)` cho filter. `draft` và `confirmed_at` không có index: trạng thái chỉ để hiển thị, không để filter.
 
 ### Dọn D1
 
@@ -303,6 +303,23 @@ npx wrangler d1 create halagames-logs          # in ra database_id
 npx wrangler d1 execute halagames-logs --remote --file=schema.sql
 ```
 
+> **DB đã tồn tại thì lệnh trên không làm gì cả.** Mọi statement trong `schema.sql` đều là `IF NOT EXISTS`,
+> nên thêm cột vào bảng đang chạy phải dùng `ALTER` riêng. Danh sách migration nằm trong comment đầu
+> `schema.sql`. Chạy migration **trước** khi deploy code đọc cột mới:
+>
+> ```bash
+> npx wrangler d1 execute halagames-logs --remote \
+>   --command "ALTER TABLE logs ADD COLUMN draft INTEGER NOT NULL DEFAULT 0;"
+> npx wrangler d1 execute halagames-logs --remote \
+>   --command "ALTER TABLE logs ADD COLUMN confirmed_at INTEGER;"
+> npx wrangler d1 execute halagames-logs --remote \
+>   --command "SELECT name FROM pragma_table_info('logs');"   # kiểm tra
+> ```
+>
+> Deploy trước khi migrate là đường **mất log**: `ingest` ghi body xuống R2 rồi mới `INSERT`, nên trong
+> khoảng đó mỗi log đều được ghi, `INSERT` fail, và vì không có row nào thì `/raw` trả null — body nằm
+> trên R2 suốt 14 ngày mà không ai đọc được.
+
 Tạo thêm một Cloudflare API token (dashboard → My Profile → API Tokens → Create Token → Custom), permission **Account → D1 → Edit**. Token R2 ở trên là access key S3, không dùng được cho D1.
 
 Lifecycle rule cho log, phải scope đúng prefix (xem cảnh báo ở mục Lưu ý):
@@ -357,7 +374,7 @@ npm test
 npm run typecheck
 ```
 
-121 test, 6 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+126 test, 6 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 
