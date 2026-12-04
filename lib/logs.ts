@@ -239,6 +239,60 @@ export async function detail(
   return { ...toMeta(row, now), content: await getText(row.r2_key) };
 }
 
+export type ConfirmAction = 'keep' | 'delete';
+
+/** The window is a `WHERE` term, not an `if` in application code, so a confirm
+ *  arriving as the window closes cannot win a race against it. `confirmed_at IS
+ *  NULL` makes a second `keep` a no-op instead of re-stamping the first one, and
+ *  `draft = 1` is what stops a stray `delete` from removing a real log.
+ *  Exported so tests/sql.test.ts can run these exact strings against SQLite. */
+export const CONFIRM_SQL = {
+  keep:
+    'UPDATE logs SET confirmed_at = ? ' +
+    'WHERE id = ? AND draft = 1 AND confirmed_at IS NULL AND created_at >= ?',
+  delete:
+    'DELETE FROM logs WHERE id = ? AND draft = 1 AND confirmed_at IS NULL AND created_at >= ?',
+} as const;
+
+export type ConfirmResult =
+  | { ok: true; action: ConfirmAction }
+  | { ok: false; status: 404 | 409; error: string };
+
+/** Settle a draft: `keep` makes it official now, `delete` drops the row (the R2
+ *  body is left to the lifecycle rule). Outside the window both do nothing.
+ *
+ *  A write that changes no row has three different causes, and a client
+ *  integrating against this needs to know which, so the failure path spends one
+ *  extra read to say. Reads are the cheap side of D1's quota. */
+export async function confirm(
+  id: string,
+  action: unknown,
+  now = Date.now(),
+): Promise<ConfirmResult> {
+  if (action !== 'keep' && action !== 'delete') {
+    throw new BadRequest("action must be 'keep' or 'delete'");
+  }
+  if (!UUID_RE.test(id)) return { ok: false, status: 404, error: 'not found' };
+
+  const cutoff = now - DRAFT_WINDOW_MS;
+  const res =
+    action === 'keep'
+      ? await query(CONFIRM_SQL.keep, [now, id, cutoff])
+      : await query(CONFIRM_SQL.delete, [id, cutoff]);
+  if ((res.meta?.changes ?? 0) > 0) return { ok: true, action };
+
+  const row = (
+    await query<Pick<LogRow, 'draft' | 'confirmed_at' | 'created_at'>>(
+      'SELECT draft, confirmed_at, created_at FROM logs WHERE id = ?',
+      [id],
+    )
+  ).results[0];
+  if (!row) return { ok: false, status: 404, error: 'not found' };
+  if (!Number(row.draft)) return { ok: false, status: 409, error: 'not a draft' };
+  if (row.confirmed_at != null) return { ok: false, status: 409, error: 'already confirmed' };
+  return { ok: false, status: 409, error: 'confirm window closed' };
+}
+
 /** An id as `crypto.randomUUID` writes it. The raw route is public, so reject a
  *  malformed id before it costs a D1 query. */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

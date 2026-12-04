@@ -71,6 +71,7 @@ Nếu muốn 3 keyword kia cũng chặt như vậy thì xoá `*`, nhưng sẽ m�
 | `GET /api/logs` | Basic | listing: `page`, `limit`, `sort`, `gameId`, `levelId`, `type` |
 | `GET /api/logs/:id` | Basic | metadata + nội dung đọc lại từ R2 (rewrite sang `?id=`) |
 | `GET /api/logs/:id/raw` | **không** | body thuần cho `?replay_data=`, kèm CORS header |
+| `POST /api/logs/:id/confirm` | `x-api-key` | chốt một draft: `{action:"keep"\|"delete"}` |
 
 Keyword lưu trên R2 ở `keywords.json`; R2 strongly consistent nên ghi xong đọc lại ra ngay. R2 chưa có `keywords.json` → dùng `DEFAULT_KEYWORDS`. Xoá hết keyword của một list thì list đó rỗng, defaults không sống lại.
 
@@ -169,6 +170,39 @@ mà đó lại đúng là lúc bản ghi đáng đọc nhất.
 
 Log thường vẫn gọi fire-and-forget được. **Draft thì không**: muốn confirm thì phải đợi response `201`
 để lấy `id`.
+
+### Xác nhận hoặc xoá một draft
+
+```
+POST https://halagames-device.vercel.app/api/logs/<id>/confirm
+x-api-key: <LOG_INGEST_KEY>
+content-type: application/json
+
+{"action": "keep"}      → chốt lại, state thành `confirmed`
+{"action": "delete"}    → xoá row, log biến mất
+```
+
+Thành công trả `200 {"id":"<id>","action":"keep"}`.
+
+Cửa sổ 5 phút nằm ngay trong `WHERE` của câu `UPDATE`/`DELETE`, không phải một phép so sánh thời gian ở
+tầng app, nên confirm đến đúng lúc cửa sổ đóng không thể thắng một cuộc đua nào. `confirmed_at IS NULL`
+làm `keep` lần hai thành vô hiệu thay vì ghi đè lần đầu, và `draft = 1` là thứ chặn một `delete` đi lạc
+xoá mất log thật.
+
+Khi câu lệnh không sửa được row nào, server chạy thêm một `SELECT` để nói đúng lý do — client tích hợp
+cần biết mình sai ở đâu, mà read là phía rẻ của quota D1:
+
+| mã | `error` | nghĩa |
+|---|---|---|
+| `400` | `action must be 'keep' or 'delete'` | thiếu `action` hoặc sai giá trị |
+| `401` | `unauthorized` | sai/thiếu `x-api-key` |
+| `404` | `not found` | không có log id đó, hoặc id sai format UUID |
+| `409` | `not a draft` | log đó gửi không phải dạng draft, nên không chốt/xoá được |
+| `409` | `already confirmed` | đã `keep` rồi |
+| `409` | `confirm window closed` | quá 5 phút, log đã thành chính thức |
+
+`delete` chỉ xoá row D1. Body trên R2 để lifecycle rule dọn trong 14 ngày — route `/raw` tra D1 trước
+nên body thành không truy cập được ngay.
 
 Gọi fire-and-forget, đừng chặn gameplay và đừng retry nhiều: `400` retry bao nhiêu lần cũng sai. Mỗi log là một row D1, trần free tier là 100.000 row ghi/ngày, nên đừng log mỗi frame — chỉ log sự kiện đáng điều tra.
 
@@ -323,7 +357,7 @@ npm test
 npm run typecheck
 ```
 
-98 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+115 test, 6 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

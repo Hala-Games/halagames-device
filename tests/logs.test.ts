@@ -6,6 +6,8 @@ let statements: { sql: string; params: unknown[] }[] = [];
 /** Rows the fake D1 returns, newest first; each test sets what it needs. */
 let rows: Record<string, unknown>[] = [];
 let count = 0;
+/** `meta.changes` the fake D1 reports for a write; 7 is what the prune test expects. */
+let changes = 7;
 
 vi.mock('../lib/store.js', () => ({
   KEYWORDS_KEY: 'keywords.json',
@@ -21,7 +23,7 @@ vi.mock('../lib/store.js', () => ({
 vi.mock('../lib/d1.js', () => ({
   query: async (sql: string, params: unknown[] = []) => {
     statements.push({ sql, params });
-    return { results: rows, success: true, meta: { changes: 7 } };
+    return { results: rows, success: true, meta: { changes } };
   },
   batch: async (list: { sql: string; params?: unknown[] }[]) => {
     for (const s of list) statements.push({ sql: s.sql, params: s.params ?? [] });
@@ -34,6 +36,7 @@ vi.mock('../lib/d1.js', () => ({
 
 const { GET, POST } = await import('../api/logs.js');
 const { GET: RAW_GET, OPTIONS: RAW_OPTIONS } = await import('../api/logs-raw.js');
+const { POST: CONFIRM_POST } = await import('../api/logs-confirm.js');
 const { logKey, prune, maybePrune, logState, RETENTION_MS, DRAFT_WINDOW_MS } = await import(
   '../lib/logs.js'
 );
@@ -61,6 +64,7 @@ beforeEach(() => {
   statements = [];
   rows = [];
   count = 0;
+  changes = 7;
   process.env.ADMIN_PASSWORD = PASSWORD;
   process.env.LOG_INGEST_KEY = KEY;
 });
@@ -425,6 +429,73 @@ describe('raw body route (public, for ?replay_data=)', () => {
     expect(await (await raw(ID)).text()).toBe('body');
     expect(statements[0].sql).toBe('SELECT r2_key FROM logs WHERE id = ?');
     expect(statements[0].params).toEqual([ID]);
+  });
+});
+
+describe('confirm', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+  const confirmReq = (
+    id: string,
+    body: unknown,
+    headers: Record<string, string> = { 'x-api-key': KEY },
+  ) =>
+    CONFIRM_POST(
+      new Request(`https://x/api/logs-confirm?id=${id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }),
+    );
+
+  it('needs the ingest key, not the admin password', async () => {
+    expect((await confirmReq(ID, { action: 'keep' }, {})).status).toBe(401);
+    expect((await confirmReq(ID, { action: 'keep' }, { authorization: basic })).status).toBe(401);
+    expect(statements).toHaveLength(0);
+  });
+
+  it('keep stamps confirmed_at, with the window in the WHERE', async () => {
+    changes = 1;
+    const res = await confirmReq(ID, { action: 'keep' });
+    expect(res.status).toBe(200);
+    expect(statements[0].sql).toContain('UPDATE logs SET confirmed_at');
+    expect(statements[0].sql).toContain('draft = 1');
+    expect(statements[0].sql).toContain('confirmed_at IS NULL');
+    expect(statements[0].sql).toContain('created_at >= ?');
+    expect(statements).toHaveLength(1); // no diagnosis query on the happy path
+  });
+
+  it('delete removes the row, under the same WHERE', async () => {
+    changes = 1;
+    expect((await confirmReq(ID, { action: 'delete' })).status).toBe(200);
+    expect(statements[0].sql).toContain('DELETE FROM logs');
+    expect(statements[0].sql).toContain('draft = 1');
+    expect(statements[0].sql).toContain('created_at >= ?');
+  });
+
+  it.each([
+    ['unknown id', [], 404, 'not found'],
+    ['not a draft', [{ draft: 0, confirmed_at: null, created_at: 0 }], 409, 'not a draft'],
+    ['already confirmed', [{ draft: 1, confirmed_at: 5, created_at: 0 }], 409, 'already confirmed'],
+    ['window closed', [{ draft: 1, confirmed_at: null, created_at: 0 }], 409, 'confirm window closed'],
+  ])('explains why it did nothing: %s', async (_label, diagnosis, status, error) => {
+    changes = 0;
+    rows = diagnosis as Record<string, unknown>[];
+    const res = await confirmReq(ID, { action: 'delete' });
+    expect(res.status).toBe(status);
+    expect(((await res.json()) as { error: string }).error).toBe(error);
+    expect(statements[1].sql).toContain('SELECT draft, confirmed_at, created_at');
+  });
+
+  it.each([undefined, 'KEEP', 'remove', 1, null])('rejects action %o with 400', async (action) => {
+    const res = await confirmReq(ID, { action });
+    expect(res.status).toBe(400);
+    expect(statements).toHaveLength(0);
+  });
+
+  it('404s a malformed id before it costs a query', async () => {
+    const res = await confirmReq('nope', { action: 'keep' });
+    expect(res.status).toBe(404);
+    expect(statements).toHaveLength(0);
   });
 });
 

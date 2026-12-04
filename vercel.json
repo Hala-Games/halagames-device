@@ -30,6 +30,10 @@
       "destination": "/api/logs-raw?id=:id"
     },
     {
+      "source": "/api/logs/:id/confirm",
+      "destination": "/api/logs-confirm?id=:id"
+    },
+    {
       "source": "/api/logs/:id",
       "destination": "/api/logs?id=:id"
     }
