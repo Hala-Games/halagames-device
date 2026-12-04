@@ -6,6 +6,8 @@ let statements: { sql: string; params: unknown[] }[] = [];
 /** Rows the fake D1 returns, newest first; each test sets what it needs. */
 let rows: Record<string, unknown>[] = [];
 let count = 0;
+/** `meta.changes` the fake D1 reports for a write; 7 is what the prune test expects. */
+let changes = 7;
 
 vi.mock('../lib/store.js', () => ({
   KEYWORDS_KEY: 'keywords.json',
@@ -21,7 +23,7 @@ vi.mock('../lib/store.js', () => ({
 vi.mock('../lib/d1.js', () => ({
   query: async (sql: string, params: unknown[] = []) => {
     statements.push({ sql, params });
-    return { results: rows, success: true, meta: { changes: 7 } };
+    return { results: rows, success: true, meta: { changes } };
   },
   batch: async (list: { sql: string; params?: unknown[] }[]) => {
     for (const s of list) statements.push({ sql: s.sql, params: s.params ?? [] });
@@ -34,7 +36,10 @@ vi.mock('../lib/d1.js', () => ({
 
 const { GET, POST } = await import('../api/logs.js');
 const { GET: RAW_GET, OPTIONS: RAW_OPTIONS } = await import('../api/logs-raw.js');
-const { logKey, prune, maybePrune, RETENTION_MS } = await import('../lib/logs.js');
+const { POST: CONFIRM_POST } = await import('../api/logs-confirm.js');
+const { logKey, prune, maybePrune, logState, RETENTION_MS, DRAFT_WINDOW_MS } = await import(
+  '../lib/logs.js'
+);
 
 const KEY = 'ingest-key';
 const PASSWORD = 'secret-pw';
@@ -59,6 +64,7 @@ beforeEach(() => {
   statements = [];
   rows = [];
   count = 0;
+  changes = 7;
   process.env.ADMIN_PASSWORD = PASSWORD;
   process.env.LOG_INGEST_KEY = KEY;
 });
@@ -105,6 +111,7 @@ describe('ingest', () => {
       'tlmn',
       'lv_12',
       'crash',
+      0,
       meta.createdAt,
     ]);
   });
@@ -137,6 +144,65 @@ describe('ingest', () => {
   });
 });
 
+describe('draft on ingest', () => {
+  it('defaults to 0, so a client that never sends it is unchanged', async () => {
+    const res = await post({ content: 'x', gameId: 'g', levelId: 'l', type: 't' });
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { state: string }).state).toBe('official');
+    expect(statements[0].sql).toContain('draft');
+    expect(statements[0].params).toContain(0);
+  });
+
+  it.each([
+    [1, 1],
+    [true, 1],
+    [0, 0],
+    [false, 0],
+    // The spec says "other types → 400"; the plan reads null as absent. The plan
+    // wins: a loose serializer emitting null meant "no draft", not "bad request".
+    [null, 0],
+  ])('accepts %o as %i', async (sent, stored) => {
+    await post({ content: 'x', gameId: 'g', levelId: 'l', type: 't', draft: sent });
+    expect(statements[0].params[5]).toBe(stored);
+  });
+
+  it.each(['1', 'true', 2, {}, []])('rejects %o with 400', async (draft) => {
+    const res = await post({ content: 'x', gameId: 'g', levelId: 'l', type: 't', draft });
+    expect(res.status).toBe(400);
+    expect(statements).toHaveLength(0);
+    expect(objects.size).toBe(0);
+  });
+
+  it('reports state pending with the time left', async () => {
+    const res = await post({ content: 'x', gameId: 'g', levelId: 'l', type: 't', draft: 1 });
+    const meta = (await res.json()) as { state: string; confirmMsLeft: number };
+    expect(meta.state).toBe('pending');
+    expect(meta.confirmMsLeft).toBeGreaterThan(4 * 60 * 1000);
+  });
+});
+
+describe('logState', () => {
+  const NOW = 1_764_800_000_000;
+  const row = (draft: number, confirmed_at: number | null, ageMs: number) => ({
+    draft,
+    confirmed_at,
+    created_at: NOW - ageMs,
+  });
+
+  it.each([
+    ['official   (never a draft)', row(0, null, 0), 'official'],
+    ['official   (pre-migration row)', row(0, null, 99 * 60_000), 'official'],
+    ['confirmed  (client said keep)', row(1, NOW, 60_000), 'confirmed'],
+    ['pending    (inside the window)', row(1, null, 60_000), 'pending'],
+    ['unanswered (window elapsed)', row(1, null, 6 * 60_000), 'unanswered'],
+  ])('%s', (_label, r, want) => expect(logState(r, NOW)).toBe(want));
+
+  it('treats the boundary as elapsed', () => {
+    expect(logState(row(1, null, DRAFT_WINDOW_MS), NOW)).toBe('unanswered');
+    expect(logState(row(1, null, DRAFT_WINDOW_MS - 1), NOW)).toBe('pending');
+  });
+});
+
 describe('cleanup', () => {
   it('deletes rows older than the retention window', async () => {
     const now = 1_700_000_000_000;
@@ -161,7 +227,10 @@ describe('listing', () => {
 
   it('defaults to newest first, 20 per page, within the retention window', async () => {
     count = 45;
-    rows = [{ id: 'a', r2_key: 'k', game_id: 'g', level_id: 'l', type: 't', created_at: 1 }];
+    rows = [
+      { id: 'a', r2_key: 'k', game_id: 'g', level_id: 'l', type: 't',
+        draft: 0, confirmed_at: null, created_at: 1 },
+    ];
     const data = (await get()).json() as unknown as Promise<{
       total: number;
       totalPages: number;
@@ -198,6 +267,25 @@ describe('listing', () => {
     expect(statements[1].params).toContain('%crash%');
   });
 
+  it('selects the draft columns and reports a state per row', async () => {
+    rows = [
+      {
+        id: 'a',
+        r2_key: 'k',
+        game_id: 'g',
+        level_id: 'l',
+        type: 't',
+        draft: 1,
+        confirmed_at: null,
+        created_at: Date.now(),
+      },
+    ];
+    const out = (await (await get()).json()) as { items: { state: string }[] };
+    expect(sql()).toContain('draft');
+    expect(sql()).toContain('confirmed_at');
+    expect(out.items[0].state).toBe('pending');
+  });
+
   it('omits an empty filter from the WHERE clause', async () => {
     await get('?gameId=&levelId=&type=');
     expect(sql()).not.toContain('game_id LIKE');
@@ -228,6 +316,8 @@ describe('detail', () => {
         game_id: 'g1',
         level_id: 'l1',
         type: 'warn',
+        draft: 0,
+        confirmed_at: null,
         created_at: 123,
       },
     ];
@@ -255,6 +345,8 @@ describe('detail', () => {
         game_id: 'g',
         level_id: 'l',
         type: 't',
+        draft: 0,
+        confirmed_at: null,
         created_at: 1,
       },
     ];
@@ -325,6 +417,13 @@ describe('raw body route (public, for ?replay_data=)', () => {
     expect(statements).toHaveLength(0);
   });
 
+  it('serves a draft body too — a crashed client never confirms', async () => {
+    const created = await post({ content: 'blob', gameId: 'g', levelId: 'l', type: 't', draft: 1 });
+    const meta = (await created.json()) as { id: string; r2Key: string };
+    rows = [{ r2_key: meta.r2Key }];
+    expect((await raw(meta.id)).status).toBe(200);
+  });
+
   it('reads the R2 key from the row, never from the caller', async () => {
     rows = [{ r2_key: 'logs/g/2026-01-01/x.txt' }];
     objects.set('logs/g/2026-01-01/x.txt', 'body');
@@ -333,6 +432,73 @@ describe('raw body route (public, for ?replay_data=)', () => {
     expect(await (await raw(ID)).text()).toBe('body');
     expect(statements[0].sql).toBe('SELECT r2_key FROM logs WHERE id = ?');
     expect(statements[0].params).toEqual([ID]);
+  });
+});
+
+describe('confirm', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+  const confirmReq = (
+    id: string,
+    body: unknown,
+    headers: Record<string, string> = { 'x-api-key': KEY },
+  ) =>
+    CONFIRM_POST(
+      new Request(`https://x/api/logs-confirm?id=${id}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      }),
+    );
+
+  it('needs the ingest key, not the admin password', async () => {
+    expect((await confirmReq(ID, { action: 'keep' }, {})).status).toBe(401);
+    expect((await confirmReq(ID, { action: 'keep' }, { authorization: basic })).status).toBe(401);
+    expect(statements).toHaveLength(0);
+  });
+
+  it('keep stamps confirmed_at, with the window in the WHERE', async () => {
+    changes = 1;
+    const res = await confirmReq(ID, { action: 'keep' });
+    expect(res.status).toBe(200);
+    expect(statements[0].sql).toContain('UPDATE logs SET confirmed_at');
+    expect(statements[0].sql).toContain('draft = 1');
+    expect(statements[0].sql).toContain('confirmed_at IS NULL');
+    expect(statements[0].sql).toContain('created_at >= ?');
+    expect(statements).toHaveLength(1); // no diagnosis query on the happy path
+  });
+
+  it('delete removes the row, under the same WHERE', async () => {
+    changes = 1;
+    expect((await confirmReq(ID, { action: 'delete' })).status).toBe(200);
+    expect(statements[0].sql).toContain('DELETE FROM logs');
+    expect(statements[0].sql).toContain('draft = 1');
+    expect(statements[0].sql).toContain('created_at >= ?');
+  });
+
+  it.each([
+    ['unknown id', [], 404, 'not found'],
+    ['not a draft', [{ draft: 0, confirmed_at: null, created_at: 0 }], 409, 'not a draft'],
+    ['already confirmed', [{ draft: 1, confirmed_at: 5, created_at: 0 }], 409, 'already confirmed'],
+    ['window closed', [{ draft: 1, confirmed_at: null, created_at: 0 }], 409, 'confirm window closed'],
+  ])('explains why it did nothing: %s', async (_label, diagnosis, status, error) => {
+    changes = 0;
+    rows = diagnosis as Record<string, unknown>[];
+    const res = await confirmReq(ID, { action: 'delete' });
+    expect(res.status).toBe(status);
+    expect(((await res.json()) as { error: string }).error).toBe(error);
+    expect(statements[1].sql).toContain('SELECT draft, confirmed_at, created_at');
+  });
+
+  it.each([undefined, 'KEEP', 'remove', 1, null])('rejects action %o with 400', async (action) => {
+    const res = await confirmReq(ID, { action });
+    expect(res.status).toBe(400);
+    expect(statements).toHaveLength(0);
+  });
+
+  it('404s a malformed id before it costs a query', async () => {
+    const res = await confirmReq('nope', { action: 'keep' });
+    expect(res.status).toBe(404);
+    expect(statements).toHaveLength(0);
   });
 });
 

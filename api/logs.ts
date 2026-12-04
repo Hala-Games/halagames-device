@@ -15,6 +15,7 @@ export async function POST(req: Request) {
       gameId: body.gameId,
       levelId: body.levelId,
       type: body.type,
+      draft: body.draft,
     });
     await maybePrune();
     return json(meta, 201);

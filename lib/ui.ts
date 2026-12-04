@@ -1,3 +1,22 @@
+/** Label for a log's draft state, shown in the Logs table.
+ *
+ *  Defined here rather than inside the page's `<script>` string so it can be
+ *  tested as a function: it is the only place the admin learns that a client
+ *  died before deciding, which is the state worth noticing. Its source is
+ *  interpolated into the page below via `.toString()`, so there is one copy.
+ *
+ *  `official` returns empty on purpose — the common case should add no noise.
+ *  The countdown rounds up, so a window with 400ms left still reads "còn 1p"
+ *  rather than claiming 0. */
+export function stateLabel(item: { state: string; confirmMsLeft?: number }): string {
+  if (item.state === 'confirmed') return '✓ client xác nhận giữ';
+  if (item.state === 'unanswered') return '⚠ client không trả lời';
+  if (item.state === 'pending') {
+    return '⏳ draft (còn ' + Math.max(1, Math.ceil((item.confirmMsLeft || 0) / 60000)) + 'p)';
+  }
+  return '';
+}
+
 export const ADMIN_HTML = `<!doctype html>
 <html lang="vi">
 <head>
@@ -72,7 +91,7 @@ export const ADMIN_HTML = `<!doctype html>
     <span class="muted" id="log-count"></span>
   </div>
   <table>
-    <thead><tr><th>Thời gian</th><th>gameId</th><th>levelId</th><th>type</th><th></th></tr></thead>
+    <thead><tr><th>Thời gian</th><th>gameId</th><th>levelId</th><th>type</th><th>trạng thái</th><th></th></tr></thead>
     <tbody id="log-rows"></tbody>
   </table>
   <div class="bar" style="margin-top:12px">
@@ -227,6 +246,10 @@ function fmtTime(ms) {
     ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
 }
 
+/* Bound by assignment, not by the embedded function's own name: a minifier is
+   free to rename it, and \`const stateLabel = function e(...)\` still works. */
+const stateLabel = ${stateLabel.toString()};
+
 /* The replay page reads the body over HTTP, so it gets the public raw route,
    not the R2 key. encodeURIComponent because it travels as a query value. */
 const REPLAY_BASE = 'https://devices.hala-remote.com/webgames/BusBlockOut/index.html';
@@ -259,7 +282,7 @@ async function loadLogs() {
     if (data.items.length === 0) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 5;
+      td.colSpan = 6;
       td.className = 'muted';
       td.textContent = 'Không có log nào khớp.';
       tr.appendChild(td);
@@ -267,7 +290,7 @@ async function loadLogs() {
     }
     for (const row of data.items) {
       const tr = document.createElement('tr');
-      for (const text of [fmtTime(row.createdAt), row.gameId, row.levelId, row.type]) {
+      for (const text of [fmtTime(row.createdAt), row.gameId, row.levelId, row.type, stateLabel(row)]) {
         const td = document.createElement('td');
         td.textContent = text;
         tr.appendChild(td);
@@ -298,7 +321,7 @@ async function loadLogs() {
     tbody.textContent = '';
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 5;
+    td.colSpan = 6;
     td.className = 'zero';
     td.textContent = 'Lỗi: ' + e.message;
     tr.appendChild(td);
