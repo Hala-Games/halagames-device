@@ -19,7 +19,7 @@ vi.mock('../lib/d1.js', () => ({
   batch: async () => [],
 }));
 
-const { CONFIRM_SQL, DRAFT_WINDOW_MS, confirm } = await import('../lib/logs.js');
+const { CONFIRM_SQL, DRAFT_WINDOW_MS, INSERT_SQL, confirm } = await import('../lib/logs.js');
 
 /** The confirm window lives in SQL, and `lib/d1.ts` binds every param as a string
  *  (the REST API documents params as array-of-string). So the whole 5-minute rule
@@ -36,11 +36,11 @@ const { keep: KEEP, delete: DELETE } = CONFIRM_SQL;
 const s = (...v: unknown[]) => v.map(String);
 
 /** Insert a row with `draft` and an age in ms, exactly as `ingest` would. */
-function insert(id: string, draft: number, ageMs: number) {
-  db.prepare(
-    'INSERT INTO logs (id, r2_key, game_id, level_id, type, draft, created_at) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?)',
-  ).run(...s(id, `logs/g/d/${id}.txt`, 'g', 'l', 't', draft, NOW - ageMs));
+function insert(id: string, draft: number, ageMs: number): number {
+  return Number(
+    db.prepare(INSERT_SQL).run(...s(id, `logs/g/d/${id}.txt`, 'g', 'l', 't', draft, NOW - ageMs))
+      .changes,
+  );
 }
 
 beforeEach(() => {
@@ -136,5 +136,25 @@ describe('confirm() end to end against a real SQLite', () => {
       error: 'already confirmed',
     });
     expect(row()).toEqual({ c: NOW });
+  });
+});
+
+/** A client may choose the id, so a taken id has to be refused rather than
+ *  overwrite the log that owns it. `INSERT OR IGNORE` is the whole mechanism. */
+describe('the INSERT, against a real SQLite', () => {
+  it('reports a taken id as zero changes instead of throwing', () => {
+    expect(insert('11111111-2222-4333-8444-555555555555', 1, 0)).toBe(1);
+    expect(insert('11111111-2222-4333-8444-555555555555', 0, 99)).toBe(0);
+  });
+
+  it('leaves the row that owns the id exactly as it was', () => {
+    insert('11111111-2222-4333-8444-555555555555', 1, 0);
+    insert('11111111-2222-4333-8444-555555555555', 0, 99);
+    expect(
+      db.prepare('SELECT draft AS d, created_at AS c FROM logs WHERE id = ?').get(
+        '11111111-2222-4333-8444-555555555555',
+      ),
+    ).toEqual({ d: 1, c: NOW });
+    expect(db.prepare('SELECT COUNT(*) AS n FROM logs').get()).toEqual({ n: 1 });
   });
 });

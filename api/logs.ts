@@ -1,5 +1,5 @@
 import { authorized, ingestAuthorized, json, unauthorized } from '../lib/auth.js';
-import { BadRequest, detail, ingest, list, maybePrune } from '../lib/logs.js';
+import { BadRequest, Conflict, detail, ingest, list, maybePrune } from '../lib/logs.js';
 
 /** Ingest. Authenticated with `x-api-key`, not Basic, because the caller is a game client.
  *  No CSRF guard is needed: a browser never attaches that header on its own. */
@@ -16,11 +16,13 @@ export async function POST(req: Request) {
       levelId: body.levelId,
       type: body.type,
       draft: body.draft,
+      id: body.id,
     });
     await maybePrune();
     return json(meta, 201);
   } catch (err) {
     if (err instanceof BadRequest) return json({ error: err.message }, 400);
+    if (err instanceof Conflict) return json({ error: err.message }, 409);
     throw err;
   }
 }

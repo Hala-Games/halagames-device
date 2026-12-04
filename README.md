@@ -67,7 +67,7 @@ Nếu muốn 3 keyword kia cũng chặt như vậy thì xoá `*`, nhưng sẽ m�
 | `GET /api/admin?action=preview` | Basic | số model khớp của từng keyword (phát hiện keyword chết) |
 | `POST /api/admin` | Basic | `{action:"add"\|"delete", list, keyword}` hoặc `{action:"run"}` |
 | `api/refresh.ts` | — | target của Schedule, không có URL public |
-| `POST /api/logs` | `x-api-key` | ingest log: `{content, gameId, levelId, type}` |
+| `POST /api/logs` | `x-api-key` | ingest log: `{content, gameId, levelId, type, draft?, id?}` |
 | `GET /api/logs` | Basic | listing: `page`, `limit`, `sort`, `gameId`, `levelId`, `type` |
 | `GET /api/logs/:id` | Basic | metadata + nội dung đọc lại từ R2 (rewrite sang `?id=`) |
 | `GET /api/logs/:id/raw` | **không** | body thuần cho `?replay_data=`, kèm CORS header |
@@ -140,6 +140,7 @@ Bốn field đầu bắt buộc, `draft` tuỳ chọn.
 | `levelId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `type` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `draft` | `1` \| `true` \| `0` \| `false` | tuỳ chọn, thiếu thì coi như `0`. Kiểu khác (kể cả chuỗi `"1"`) → `400` |
+| `id` | UUID | tuỳ chọn, thiếu thì server tự sinh. Không phải UUID → `400`. Đã tồn tại → `409`, không ghi gì |
 
 Ba field `gameId`/`levelId`/`type` không nhận khoảng trắng, `/`, tiếng Việt có dấu hay ký tự lạ. Sai một field là cả request bị từ chối, không có log nào được ghi. `type` là chuỗi tự do, không phải enum: client tự quy ước (`crash`, `net_error`, `desync`…), miễn hợp regex.
 
@@ -151,6 +152,28 @@ Thành công trả `201`:
 ```
 
 Thất bại trả `400 {"error":"..."}` (sai input) hoặc `401` (sai/thiếu `x-api-key`). Log giữ **14 ngày** rồi tự xoá.
+
+### `id` do client tự sinh
+
+Client gửi kèm `id` (UUID) thì server ghi đúng id đó; không gửi thì server tự sinh. Mục đích: client vẫn
+biết `id` để gọi confirm **dù response không về tới nó**.
+
+Id trùng trả `409 {"error":"duplicate id"}` và **không ghi gì cả**.
+
+Hai thứ ở đây là bắt buộc, không phải cho gọn:
+
+- **Phải validate đúng format UUID.** `id` đi vào R2 key (`logs/{gameId}/{ngày}/{id}.txt`), nên một giá
+  trị như `../../devices` sẽ thoát khỏi prefix `logs/`. Sai format trả `400`.
+- **`INSERT` chạy trước khi ghi R2**, ngược với thứ tự cũ. Vì client chọn được `id`, ghi R2 trước nghĩa là
+  một `id` trùng sẽ **ghi đè body của log đang giữ id đó** trước khi `INSERT` kịp từ chối. `INSERT OR
+  IGNORE` trả `changes: 0` là tín hiệu trùng, không cần parse error text.
+
+Đánh đổi của thứ tự mới: nếu `INSERT` xong mà ghi R2 lỗi thì còn lại một row không có body — detail view
+báo `body expired`, một trạng thái **nhìn thấy được**. Thứ tự cũ để lại body trên R2 mà không row nào trỏ
+tới, tức là không ai biết nó tồn tại. Cái nhìn thấy được thì tốt hơn.
+
+`id` được hạ về chữ thường, vì primary key TEXT của SQLite phân biệt hoa thường — cùng một UUID viết hai
+kiểu sẽ thành hai row khác nhau.
 
 ### `draft` và trạng thái
 
@@ -374,7 +397,7 @@ npm test
 npm run typecheck
 ```
 
-127 test, 6 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+139 test, 6 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

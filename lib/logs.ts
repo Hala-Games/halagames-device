@@ -84,6 +84,10 @@ const COLS = 'id, r2_key, game_id, level_id, type, draft, confirmed_at, created_
 /** Thrown for anything the caller got wrong; the handler turns it into a 400. */
 export class BadRequest extends Error {}
 
+/** Thrown when the caller's request collides with something already stored;
+ *  the handler turns it into a 409. */
+export class Conflict extends Error {}
+
 export function validField(value: unknown, name: string): string {
   if (typeof value !== 'string') throw new BadRequest(`${name} must be a string`);
   const v = value.trim();
@@ -91,6 +95,18 @@ export function validField(value: unknown, name: string): string {
   if (v.length > MAX_FIELD_LENGTH) throw new BadRequest(`${name} longer than ${MAX_FIELD_LENGTH}`);
   if (!FIELD_RE.test(v)) throw new BadRequest(`${name} allows only A-Z a-z 0-9 . _ -`);
   return v;
+}
+
+/** A client may choose the id so it can confirm a draft even when the response
+ *  never arrives. Validation is load-bearing, not tidiness: the id goes into the
+ *  R2 key, so an unchecked value escapes the `logs/` prefix. Lowercased, because
+ *  SQLite's TEXT primary key is case-sensitive and the same UUID in two cases
+ *  would otherwise become two rows. */
+function validId(value: unknown): string {
+  if (value === undefined || value === null) return crypto.randomUUID();
+  if (typeof value !== 'string') throw new BadRequest('id must be a string');
+  if (!UUID_RE.test(value)) throw new BadRequest('id must be a UUID');
+  return value.toLowerCase();
 }
 
 /** Optional on ingest, so a client that never sends it keeps working. Anything
@@ -124,6 +140,7 @@ export async function ingest(input: {
   levelId: unknown;
   type: unknown;
   draft?: unknown;
+  id?: unknown;
 }): Promise<LogMeta> {
   if (typeof input.content !== 'string' || input.content === '') {
     throw new BadRequest('content must be a non-empty string');
@@ -135,18 +152,20 @@ export async function ingest(input: {
   const levelId = validField(input.levelId, 'levelId');
   const type = validField(input.type, 'type');
   const draft = validDraft(input.draft);
+  const id = validId(input.id);
 
-  const id = crypto.randomUUID();
   const createdAt = Date.now();
   const r2Key = logKey(gameId, id, createdAt);
 
-  // R2 first: an orphan object expires on its own, while an orphan row is a broken detail view.
+  // D1 first, and OR IGNORE so a taken id reports changes 0 rather than an error
+  // string we would have to parse. The order matters only because the client may
+  // choose the id: writing R2 first would overwrite the body of the log that
+  // already owns that id before the INSERT could refuse it. A failed R2 write
+  // after a successful INSERT leaves a row whose detail view says "body expired",
+  // which is a visible state; the reverse leaves a body nothing can reach.
+  const res = await query(INSERT_SQL, [id, r2Key, gameId, levelId, type, draft, createdAt]);
+  if ((res.meta?.changes ?? 0) === 0) throw new Conflict('duplicate id');
   await putText(r2Key, input.content);
-  await query(
-    'INSERT INTO logs (id, r2_key, game_id, level_id, type, draft, created_at) ' +
-      'VALUES (?, ?, ?, ?, ?, ?, ?)',
-    [id, r2Key, gameId, levelId, type, draft, createdAt],
-  );
 
   return toMeta(
     {
@@ -238,6 +257,13 @@ export async function detail(
   if (!row) return null;
   return { ...toMeta(row, now), content: await getText(row.r2_key) };
 }
+
+/** `OR IGNORE` is what turns a taken id into `changes: 0` instead of an error
+ *  string we would have to parse out of D1's REST response. Exported so
+ *  tests/sql.test.ts can run this exact statement against SQLite. */
+export const INSERT_SQL =
+  'INSERT OR IGNORE INTO logs (id, r2_key, game_id, level_id, type, draft, created_at) ' +
+  'VALUES (?, ?, ?, ?, ?, ?, ?)';
 
 export type ConfirmAction = 'keep' | 'delete';
 

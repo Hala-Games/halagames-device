@@ -19,7 +19,8 @@ content-type: application/json
   "gameId": "tlmn",
   "levelId": "lv_12",
   "type": "crash",
-  "draft": 1
+  "draft": 1,
+  "id": "0f8a1b2c-3d4e-4f50-8a6b-7c8d9e0f1a2b"
 }
 ```
 
@@ -30,6 +31,7 @@ content-type: application/json
 | `levelId` | string | có | chỉ `A-Z a-z 0-9 . _ -`, ≤ 64 ký tự |
 | `type` | string | có | chỉ `A-Z a-z 0-9 . _ -`, ≤ 64 ký tự |
 | `draft` | `1` / `true` / `0` / `false` | không | thiếu thì coi như `0` |
+| `id` | UUID | không | thiếu thì server tự sinh. Trùng → `409`, không ghi gì |
 
 `gameId`/`levelId`/`type` **không nhận** khoảng trắng, `/`, tiếng Việt có dấu, ký tự lạ. Sai một field là cả
 request bị từ chối, không log nào được ghi. Chuỗi `"1"` cho `draft` cũng bị từ chối — gửi số `1` hoặc `true`.
@@ -51,7 +53,33 @@ Thành công `201`:
 }
 ```
 
-Lỗi: `400 {"error":"..."}` (sai input — retry bao nhiêu lần cũng sai), `401` (sai/thiếu key).
+Lỗi: `400 {"error":"..."}` (sai input — retry bao nhiêu lần cũng sai), `401` (sai/thiếu key),
+`409 {"error":"duplicate id"}` (đã có log mang `id` đó).
+
+---
+
+## 1b. Tự sinh `id` (khuyến nghị khi dùng draft)
+
+Nếu bạn định gọi confirm, hãy **tự sinh `id` và gửi kèm**, đừng chờ lấy `id` từ response:
+
+```csharp
+var id = System.Guid.NewGuid().ToString();   // "0f8a1b2c-3d4e-4f50-8a6b-7c8d9e0f1a2b"
+```
+
+Lý do: mạng rớt hoặc app bị kill thì response `201` không về tới bạn, và không có `id` thì không confirm
+được — log sẽ nằm đó 5 phút rồi tự thành chính thức dù bạn muốn xoá. Tự sinh `id` thì bạn luôn biết phải
+confirm cái nào.
+
+Ba điều cần nhớ:
+
+- **Phải đúng format UUID.** Sai format trả `400`. Gửi `Guid.NewGuid().ToString()` là đúng.
+- **Chữ hoa chữ thường không quan trọng** — server hạ về chữ thường. Nhưng khi gọi confirm thì cứ gửi
+  lại đúng chuỗi bạn đã sinh, server tự khớp.
+- **Mỗi log một `id` mới.** Dùng lại `id` cũ trả `409` và **không ghi gì** — log cũ không bị ghi đè.
+
+`409 duplicate id` nghĩa là **đã có** log mang id đó. Nếu đó là lần gửi trước của chính bạn vừa timeout
+thì log đã được ghi rồi, coi như thành công và đi confirm bình thường. **Đừng retry với `id` khác** nếu
+bạn chỉ muốn một log — như vậy sẽ thành hai log.
 
 ---
 
@@ -113,10 +141,7 @@ public static class HalaLog
     const string KEY  = "<LOG_INGEST_KEY>";
 
     [System.Serializable]
-    class Body { public string content, gameId, levelId, type; public int draft; }
-
-    [System.Serializable]
-    class Created { public string id; public string state; }
+    class Body { public string content, gameId, levelId, type, id; public int draft; }
 
     static UnityWebRequest Post(string url, string json)
     {
@@ -131,7 +156,7 @@ public static class HalaLog
         return req;
     }
 
-    /// Log thường: gửi rồi quên.
+    /// Log thường: gửi rồi quên. Server tự sinh id.
     public static void Send(string content, string gameId, string levelId, string type)
     {
         var body = new Body { content = content, gameId = gameId, levelId = levelId, type = type, draft = 0 };
@@ -140,21 +165,21 @@ public static class HalaLog
         op.completed += _ => req.Dispose();
     }
 
-    /// Draft: trả id qua callback để confirm sau. id = null nếu gửi thất bại.
+    /// Draft voi id tu sinh. Goi Guid.NewGuid().ToString() roi truyen vao day,
+    /// de confirm duoc ngay ca khi response khong ve toi.
     public static IEnumerator SendDraft(
-        string content, string gameId, string levelId, string type, System.Action<string> onId)
+        string content, string gameId, string levelId, string type, string id)
     {
-        var body = new Body { content = content, gameId = gameId, levelId = levelId, type = type, draft = 1 };
+        var body = new Body
+        {
+            content = content, gameId = gameId, levelId = levelId, type = type, id = id, draft = 1,
+        };
         using (var req = Post(BASE + "/api/logs", JsonUtility.ToJson(body)))
         {
             yield return req.SendWebRequest();
-            if (req.result != UnityWebRequest.Result.Success)
-            {
+            // 409 = id da ton tai, tuc la lan gui truoc da thanh cong. Khong phai loi.
+            if (req.result != UnityWebRequest.Result.Success && req.responseCode != 409)
                 Debug.LogWarning($"log failed {req.responseCode} {req.downloadHandler.text}");
-                onId(null);
-                yield break;
-            }
-            onId(JsonUtility.FromJson<Created>(req.downloadHandler.text).id);
         }
     }
 
@@ -175,10 +200,11 @@ public static class HalaLog
 Dùng:
 
 ```csharp
-string logId = null;
+// Tự sinh id: biết trước, nên không phụ thuộc response có về hay không.
+string logId = System.Guid.NewGuid().ToString();
 
 // Bắt đầu màn: ghi tạm.
-yield return HalaLog.SendDraft(replayJson, "tlmn", "lv_12", "replay", id => logId = id);
+yield return HalaLog.SendDraft(replayJson, "tlmn", "lv_12", "replay", logId);
 
 // Kết màn, trong vòng 5 phút:
 if (playerCrashedOrSomethingInteresting)

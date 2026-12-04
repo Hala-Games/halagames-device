@@ -104,7 +104,7 @@ describe('ingest', () => {
 
     expect(meta.r2Key).toMatch(/^logs\/tlmn\/\d{4}-\d{2}-\d{2}\/[0-9a-f-]{36}\.txt$/);
     expect(objects.get(meta.r2Key)).toBe('boom\nstack');
-    expect(statements[0].sql).toContain('INSERT INTO logs');
+    expect(statements[0].sql).toContain('INSERT OR IGNORE INTO logs');
     expect(statements[0].params).toEqual([
       meta.id,
       meta.r2Key,
@@ -178,6 +178,66 @@ describe('draft on ingest', () => {
     const meta = (await res.json()) as { state: string; confirmMsLeft: number };
     expect(meta.state).toBe('pending');
     expect(meta.confirmMsLeft).toBeGreaterThan(4 * 60 * 1000);
+  });
+});
+
+describe('client-supplied id', () => {
+  const ID = '11111111-2222-4333-8444-555555555555';
+  const body = (id?: unknown) => ({
+    content: 'x',
+    gameId: 'g',
+    levelId: 'l',
+    type: 't',
+    ...(id === undefined ? {} : { id }),
+  });
+
+  it('uses the id the client sent, in the row and in the R2 key', async () => {
+    const res = await post(body(ID));
+    expect(res.status).toBe(201);
+    const meta = (await res.json()) as { id: string; r2Key: string };
+    expect(meta.id).toBe(ID);
+    expect(meta.r2Key).toContain(ID);
+    expect(statements[0].params[0]).toBe(ID);
+  });
+
+  it('generates one when the client sends none', async () => {
+    const meta = (await (await post(body())).json()) as { id: string };
+    expect(meta.id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('lowercases it, so the same UUID cannot become two rows', async () => {
+    const meta = (await (await post(body(ID.toUpperCase()))).json()) as { id: string };
+    expect(meta.id).toBe(ID);
+  });
+
+  it.each([
+    ['not a uuid', 'abc'],
+    ['path traversal', '../../devices'],
+    ['empty', ''],
+    ['a number', 7],
+    ['a uuid with trailing junk', `${ID}x`],
+  ])('rejects %s with 400 and writes nothing', async (_label, id) => {
+    const res = await post(body(id));
+    expect(res.status).toBe(400);
+    expect(objects.size).toBe(0);
+    expect(statements).toHaveLength(0);
+  });
+
+  it('reports a duplicate as 409 without touching the existing body', async () => {
+    changes = 0; // the fake D1 reporting INSERT OR IGNORE finding the id taken
+    const res = await post(body(ID));
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { error: string }).error).toBe('duplicate id');
+    // The load-bearing assertion: R2 is never written, so a duplicate id cannot
+    // overwrite the body of the log that already owns it.
+    expect(objects.size).toBe(0);
+  });
+
+  it('inserts before writing R2, which is what makes the duplicate check safe', async () => {
+    changes = 1;
+    await post(body(ID));
+    expect(statements[0].sql).toContain('INSERT OR IGNORE INTO logs');
+    expect(objects.size).toBe(1);
   });
 });
 
