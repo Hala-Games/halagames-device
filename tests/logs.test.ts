@@ -158,6 +158,9 @@ describe('draft on ingest', () => {
     [true, 1],
     [0, 0],
     [false, 0],
+    // The spec says "other types → 400"; the plan reads null as absent. The plan
+    // wins: a loose serializer emitting null meant "no draft", not "bad request".
+    [null, 0],
   ])('accepts %o as %i', async (sent, stored) => {
     await post({ content: 'x', gameId: 'g', levelId: 'l', type: 't', draft: sent });
     expect(statements[0].params[5]).toBe(stored);
