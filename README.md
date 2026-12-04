@@ -130,7 +130,7 @@ content-type: application/json
 {"content": "...", "gameId": "tlmn", "levelId": "lv_12", "type": "crash"}
 ```
 
-Cả 4 field đều bắt buộc.
+Bốn field đầu bắt buộc, `draft` tuỳ chọn.
 
 | field | kiểu | giới hạn |
 |---|---|---|
@@ -138,16 +138,37 @@ Cả 4 field đều bắt buộc.
 | `gameId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `levelId` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
 | `type` | string | `[A-Za-z0-9._-]`, ≤ 64 ký tự |
+| `draft` | `1` \| `true` \| `0` \| `false` | tuỳ chọn, thiếu thì coi như `0`. Kiểu khác (kể cả chuỗi `"1"`) → `400` |
 
 Ba field `gameId`/`levelId`/`type` không nhận khoảng trắng, `/`, tiếng Việt có dấu hay ký tự lạ. Sai một field là cả request bị từ chối, không có log nào được ghi. `type` là chuỗi tự do, không phải enum: client tự quy ước (`crash`, `net_error`, `desync`…), miễn hợp regex.
 
 Thành công trả `201`:
 
 ```json
-{"id":"<uuid>","gameId":"tlmn","levelId":"lv_12","type":"crash","createdAt":1764745200000,"r2Key":"logs/tlmn/2026-12-03/<uuid>.txt"}
+{"id":"<uuid>","gameId":"tlmn","levelId":"lv_12","type":"crash","createdAt":1764745200000,
+ "r2Key":"logs/tlmn/2026-12-03/<uuid>.txt","state":"official"}
 ```
 
 Thất bại trả `400 {"error":"..."}` (sai input) hoặc `401` (sai/thiếu `x-api-key`). Log giữ **14 ngày** rồi tự xoá.
+
+### `draft` và trạng thái
+
+Gửi `draft: 1` nghĩa là "ghi tạm": trong **5 phút** client có thể gọi
+[confirm](#xac-nhan-hoac-xoa-mot-draft) để xoá nó hoặc chốt nó lại. Hết 5 phút mà không ai gọi thì nó
+thành chính thức — mặc định là **giữ**, không phải mất, vì client crash thì confirm không bao giờ tới
+mà đó lại đúng là lúc bản ghi đáng đọc nhất.
+
+`state` trả về trong response và trong listing, suy ra lúc đọc chứ không lưu:
+
+| `state` | nghĩa |
+|---|---|
+| `official` | log thường, không gửi dạng draft |
+| `pending` | draft còn trong cửa sổ 5 phút, kèm `confirmMsLeft` là số ms còn lại |
+| `confirmed` | client đã gọi `keep` |
+| `unanswered` | draft hết 5 phút mà client không trả lời — thường là nó đã chết |
+
+Log thường vẫn gọi fire-and-forget được. **Draft thì không**: muốn confirm thì phải đợi response `201`
+để lấy `id`.
 
 Gọi fire-and-forget, đừng chặn gameplay và đừng retry nhiều: `400` retry bao nhiêu lần cũng sai. Mỗi log là một row D1, trần free tier là 100.000 row ghi/ngày, nên đừng log mỗi frame — chỉ log sự kiện đáng điều tra.
 
@@ -302,7 +323,7 @@ npm test
 npm run typecheck
 ```
 
-79 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
+98 test, 5 file trong `tests/`: `lib/match.test.ts` (decode UTF-16/UTF-8, parse CSV có quote/newline, rule khớp keyword, guard header + số dòng, normalize) và `api/admin.test.ts` (auth sai/thiếu/malformed → 401, form content-type → 415, list/action/keyword sai → 400, add đầu tiên trên store rỗng dựng đúng `devices.json`, source lỗi 503 hoặc header đổi thì `devices.json` giữ nguyên và `lastRun.ok=false`, state + preview). `tests/logs.test.ts` (ingest auth, R2 key layout, mọi case input xấu kể cả `gameId` dạng `../../etc`, escape LIKE, clamp limit/page, whitelist sort, dọn theo xác suất, detail 404 khi R2 đã xoá) và `tests/ui.test.ts` (biên dịch đoạn `<script>` trong `ADMIN_HTML` bằng `new Function` — backtick lạc trong template literal sẽ làm chết cả trang mà tsc không thấy).
 
 `tests/d1.test.ts` kiểm client D1: đúng URL endpoint, mọi param gửi dạng string (REST API khai báo `params` là array of string), và bốn đường lỗi — HTTP lỗi, `success:false`, statement fail, body không phải JSON.
 

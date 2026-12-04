@@ -8,6 +8,11 @@ CREATE TABLE IF NOT EXISTS logs (
   game_id    TEXT    NOT NULL,
   level_id   TEXT    NOT NULL,
   type       TEXT    NOT NULL,
+  -- 1 means the row was submitted as a draft. It never changes after the insert
+  -- the current state is derived from confirmed_at and the row's age, see logState
+  draft        INTEGER NOT NULL DEFAULT 0,
+  -- Set by a client calling confirm with action keep. NULL means it never answered
+  confirmed_at INTEGER,
   created_at INTEGER NOT NULL   -- Unix epoch milliseconds
 );
 
